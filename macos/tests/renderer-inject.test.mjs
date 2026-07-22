@@ -107,6 +107,11 @@ assert.match(
 );
 assert.match(
   css,
+  /main\.main-surface:has\(> #codex-dream-skin-audio\) \.dream-skin-home\s*\{[\s\S]{0,100}z-index:\s*1;/,
+  "The WebGL background must stay behind the home route content.",
+);
+assert.match(
+  css,
   /\.composer-surface-chrome p\.placeholder::after\s*\{[\s\S]{0,120}color:\s*rgb\(var\(--ds-muted-rgb\) \/ \.82\) !important;[\s\S]{0,80}opacity:\s*1 !important;/,
   "Composer placeholder text must not inherit a stale native color with double opacity.",
 );
@@ -155,32 +160,309 @@ function createClassList(initial = []) {
   };
 }
 
+function createFakeWebGL({ compile = true, link = true } = {}) {
+  let nextId = 1;
+  const live = {
+    shaders: new Set(),
+    programs: new Set(),
+    vertexArrays: new Set(),
+    buffers: new Set(),
+  };
+  const deleted = {
+    shaders: new Set(),
+    programs: new Set(),
+    vertexArrays: new Set(),
+    buffers: new Set(),
+  };
+  const allocations = new Map();
+  const makeResource = (kind, collection, details = {}) => {
+    const resource = { kind, id: nextId++, ...details };
+    live[collection].add(resource);
+    return resource;
+  };
+  const requireLive = (collection, resource, action) => {
+    assert.ok(resource && live[collection].has(resource),
+      `${action} requires a live ${collection.replace(/s$/, "")}.`);
+  };
+  const deleteResource = (collection, resource, action) => {
+    requireLive(collection, resource, action);
+    live[collection].delete(resource);
+    deleted[collection].add(resource);
+  };
+  let currentProgram = null;
+  let currentVertexArray = null;
+  const boundBuffers = new Map();
+  const calls = {
+    contextOptions: null,
+    shaderSources: [],
+    bufferData: [],
+    bufferSubData: [],
+    bufferOverruns: [],
+    draws: [],
+    blendFuncSeparate: [],
+    viewports: [],
+    uniforms: new Map(),
+    deletedBuffers: 0,
+    deletedPrograms: 0,
+    deletedShaders: 0,
+    deletedVertexArrays: 0,
+  };
+  const gl = {
+    VERTEX_SHADER: 0x8B31,
+    FRAGMENT_SHADER: 0x8B30,
+    COMPILE_STATUS: 0x8B81,
+    LINK_STATUS: 0x8B82,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88E4,
+    DYNAMIC_DRAW: 0x88E8,
+    FLOAT: 0x1406,
+    TRIANGLES: 0x0004,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    DEPTH_TEST: 0x0B71,
+    CULL_FACE: 0x0B44,
+    BLEND: 0x0BE2,
+    LEQUAL: 0x0203,
+    BACK: 0x0405,
+    SRC_ALPHA: 0x0302,
+    ONE: 1,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    createShader(type) {
+      return makeResource("shader", "shaders", { type, compiled: false, source: "" });
+    },
+    shaderSource(shader, source) {
+      requireLive("shaders", shader, "shaderSource");
+      shader.source = source;
+      calls.shaderSources.push(source);
+    },
+    compileShader(shader) {
+      requireLive("shaders", shader, "compileShader");
+      shader.compiled = compile;
+    },
+    getShaderParameter(shader, parameter) {
+      requireLive("shaders", shader, "getShaderParameter");
+      assert.equal(parameter, gl.COMPILE_STATUS);
+      return shader.compiled;
+    },
+    deleteShader(shader) {
+      deleteResource("shaders", shader, "deleteShader");
+      calls.deletedShaders += 1;
+    },
+    createProgram() {
+      return makeResource("program", "programs", { attached: new Set(), linked: false });
+    },
+    attachShader(program, shader) {
+      requireLive("programs", program, "attachShader");
+      requireLive("shaders", shader, "attachShader");
+      program.attached.add(shader);
+    },
+    linkProgram(program) {
+      requireLive("programs", program, "linkProgram");
+      program.linked = link && program.attached.size === 2
+        && [...program.attached].every((shader) => shader.compiled);
+    },
+    getProgramParameter(program, parameter) {
+      requireLive("programs", program, "getProgramParameter");
+      assert.equal(parameter, gl.LINK_STATUS);
+      return program.linked;
+    },
+    deleteProgram(program) {
+      deleteResource("programs", program, "deleteProgram");
+      if (currentProgram === program) currentProgram = null;
+      calls.deletedPrograms += 1;
+    },
+    createVertexArray() {
+      return makeResource("vertex-array", "vertexArrays", { attributes: new Map() });
+    },
+    bindVertexArray(vertexArray) {
+      if (vertexArray !== null) requireLive("vertexArrays", vertexArray, "bindVertexArray");
+      currentVertexArray = vertexArray;
+    },
+    deleteVertexArray(vertexArray) {
+      deleteResource("vertexArrays", vertexArray, "deleteVertexArray");
+      if (currentVertexArray === vertexArray) currentVertexArray = null;
+      calls.deletedVertexArrays += 1;
+    },
+    createBuffer() { return makeResource("buffer", "buffers"); },
+    bindBuffer(target, buffer) {
+      assert.equal(target, gl.ARRAY_BUFFER);
+      if (buffer !== null) requireLive("buffers", buffer, "bindBuffer");
+      boundBuffers.set(target, buffer);
+    },
+    bufferData(target, data, usage) {
+      const buffer = boundBuffers.get(target);
+      requireLive("buffers", buffer, "bufferData");
+      const bytes = typeof data === "number" ? data : data.byteLength;
+      allocations.set(buffer, bytes);
+      calls.bufferData.push({
+        target,
+        buffer,
+        bytes,
+        usage,
+      });
+    },
+    bufferSubData(target, offset, data) {
+      const buffer = boundBuffers.get(target);
+      requireLive("buffers", buffer, "bufferSubData");
+      const allocationBytes = allocations.get(buffer);
+      assert.ok(Number.isInteger(allocationBytes), "bufferSubData requires allocated storage.");
+      const end = offset + data.byteLength;
+      const outOfBounds = offset < 0 || end > allocationBytes;
+      const record = {
+        target,
+        buffer,
+        offset,
+        end,
+        allocationBytes,
+        outOfBounds,
+        data,
+        values: new Float32Array(data),
+      };
+      calls.bufferSubData.push(record);
+      if (outOfBounds) calls.bufferOverruns.push(record);
+      assert.equal(outOfBounds, false, "bufferSubData must stay within fixed GPU storage.");
+    },
+    deleteBuffer(buffer) {
+      deleteResource("buffers", buffer, "deleteBuffer");
+      allocations.delete(buffer);
+      for (const [target, bound] of boundBuffers) {
+        if (bound === buffer) boundBuffers.set(target, null);
+      }
+      calls.deletedBuffers += 1;
+    },
+    enableVertexAttribArray(index) {
+      requireLive("vertexArrays", currentVertexArray, "enableVertexAttribArray");
+      const attribute = currentVertexArray.attributes.get(index) || {};
+      currentVertexArray.attributes.set(index, { ...attribute, enabled: true });
+    },
+    vertexAttribPointer(index, size, type, normalized, stride, offset) {
+      requireLive("vertexArrays", currentVertexArray, "vertexAttribPointer");
+      const buffer = boundBuffers.get(gl.ARRAY_BUFFER);
+      requireLive("buffers", buffer, "vertexAttribPointer");
+      const attribute = currentVertexArray.attributes.get(index) || {};
+      currentVertexArray.attributes.set(index, {
+        ...attribute, buffer, size, type, normalized, stride, offset,
+      });
+    },
+    vertexAttribDivisor() {},
+    getUniformLocation(program, name) {
+      requireLive("programs", program, "getUniformLocation");
+      return { program, name };
+    },
+    useProgram(program) {
+      if (program !== null) {
+        requireLive("programs", program, "useProgram");
+        assert.equal(program.linked, true, "useProgram requires a linked program.");
+      }
+      currentProgram = program;
+    },
+    uniformMatrix4fv(location, _transpose, value) {
+      assert.equal(location.program, currentProgram);
+      calls.uniforms.set(location.name, new Float32Array(value));
+    },
+    uniform4f(location, ...value) {
+      assert.equal(location.program, currentProgram);
+      calls.uniforms.set(location.name, value);
+    },
+    uniform4fv(location, value) {
+      assert.equal(location.program, currentProgram);
+      calls.uniforms.set(location.name, new Float32Array(value));
+    },
+    uniform2f(location, ...value) {
+      assert.equal(location.program, currentProgram);
+      calls.uniforms.set(location.name, value);
+    },
+    uniform1f(location, value) {
+      assert.equal(location.program, currentProgram);
+      calls.uniforms.set(location.name, value);
+    },
+    viewport(...value) { calls.viewports.push(value); },
+    clearColor() {},
+    clear() {},
+    enable() {},
+    depthFunc() {},
+    cullFace() {},
+    blendFunc() {},
+    blendFuncSeparate(...value) { calls.blendFuncSeparate.push(value); },
+    depthMask() {},
+    drawArraysInstanced(mode, first, count, instances) {
+      requireLive("programs", currentProgram, "drawArraysInstanced");
+      assert.equal(currentProgram.linked, true);
+      requireLive("vertexArrays", currentVertexArray, "drawArraysInstanced");
+      const arrayBuffer = boundBuffers.get(gl.ARRAY_BUFFER);
+      requireLive("buffers", arrayBuffer, "drawArraysInstanced");
+      calls.draws.push({
+        tuple: [mode, first, count, instances],
+        program: currentProgram,
+        vertexArray: currentVertexArray,
+        arrayBuffer,
+      });
+    },
+  };
+  return {
+    gl,
+    calls,
+    resources: {
+      live,
+      deleted,
+      allocations,
+      boundBuffers,
+      state: {
+        get currentProgram() { return currentProgram; },
+        get currentVertexArray() { return currentVertexArray; },
+        get boundArrayBuffer() { return boundBuffers.get(gl.ARRAY_BUFFER) ?? null; },
+      },
+    },
+  };
+}
+
 function createFixture(theme, {
   nativeShell = "light",
   analysisFixture = null,
   analysisCache = null,
   animationFrame = false,
+  webgl2 = null,
+  canvas2d = true,
+  reducedMotion = false,
+  hidden = false,
+  innerWidth = 1280,
+  innerHeight = 800,
+  devicePixelRatio = 1,
+  composerRect = null,
+  contentRect = null,
+  artSafe = null,
 } = {}) {
   let fixtureShell = nativeShell;
   const nodes = new Map();
+  const connectedNodes = new Set();
+  const createdCanvases = [];
   const attributes = new Map();
+  if (artSafe !== null) attributes.set("data-dream-art-safe", String(artSafe));
   const bodyAttributes = new Map();
   const observers = [];
   const resizeObservers = [];
   const timers = new Map();
   const animationFrames = new Map();
+  const documentListeners = new Map();
+  const mediaQueries = new Map();
   let nextTimer = 1;
   let nextFrame = 1;
   let nextBlob = 1;
+  let clockMs = 0;
+  let fixtureHidden = hidden;
+  const connectNode = (node, parent) => {
+    node.parentElement = parent;
+    node.isConnected = true;
+    connectedNodes.add(node);
+    if (node.id) nodes.set(node.id, node);
+  };
   const rootStyle = createStyleDeclaration();
   const root = {
     className: nativeShell === "dark" ? "electron-dark" : "electron-light",
     classList: createClassList(),
     style: rootStyle,
     appendChild(node) {
-      node.parentElement = root;
-      node.isConnected = true;
-      if (node.id) nodes.set(node.id, node);
+      connectNode(node, root);
     },
     getAttribute(name) { return attributes.get(name) ?? null; },
     setAttribute(name, value) { attributes.set(name, String(value)); },
@@ -189,9 +471,7 @@ function createFixture(theme, {
   const body = {
     className: "",
     appendChild(node) {
-      node.parentElement = body;
-      node.isConnected = true;
-      if (node.id) nodes.set(node.id, node);
+      connectNode(node, body);
     },
     getAttribute(name) { return bodyAttributes.get(name) ?? null; },
     setAttribute(name, value) { bodyAttributes.set(name, String(value)); },
@@ -200,19 +480,25 @@ function createFixture(theme, {
   const shellMain = {
     classList: createClassList(),
     prepend(node) {
-      node.parentElement = shellMain;
-      node.isConnected = true;
-      if (node.id) nodes.set(node.id, node);
+      connectNode(node, shellMain);
     },
     getBoundingClientRect() {
       return { ...shellBox };
     },
   };
+  const composerNode = composerRect ? {
+    getBoundingClientRect() { return { ...composerRect }; },
+  } : null;
+  const contentNode = contentRect ? {
+    getBoundingClientRect() { return { ...contentRect }; },
+  } : null;
 
   const createElement = (tagName) => {
     const childNodes = new Map();
     const elementAttributes = new Map();
+    const eventListeners = new Map();
     const element = {
+      tagName: String(tagName).toUpperCase(),
       id: "",
       dataset: {},
       style: createStyleDeclaration(),
@@ -224,28 +510,71 @@ function createFixture(theme, {
       innerHTML: "",
       setAttribute(name, value) { elementAttributes.set(name, String(value)); },
       getAttribute(name) { return elementAttributes.get(name) ?? null; },
+      addEventListener(type, callback) {
+        if (!eventListeners.has(type)) eventListeners.set(type, new Set());
+        eventListeners.get(type).add(callback);
+      },
+      removeEventListener(type, callback) {
+        eventListeners.get(type)?.delete(callback);
+      },
+      dispatchEvent(event) {
+        for (const callback of eventListeners.get(event.type) ?? []) callback(event);
+      },
+      listenerCount(type) {
+        return eventListeners.get(type)?.size ?? 0;
+      },
       querySelector(selector) {
         if (!childNodes.has(selector)) childNodes.set(selector, { textContent: "" });
         return childNodes.get(selector);
       },
       remove() {
         element.isConnected = false;
-        if (element.id) nodes.delete(element.id);
+        connectedNodes.delete(element);
+        if (element.id && nodes.get(element.id) === element) nodes.delete(element.id);
       },
     };
     if (tagName === "canvas") {
+      createdCanvases.push(element);
       element.width = 0;
       element.height = 0;
       element.drawCalls = 0;
-      element.getContext = () => ({
-        clearRect() {},
-        drawImage() {},
-        fillRect() { element.drawCalls += 1; },
-        getImageData() {
-          return { data: analysisFixture?.pixels ?? new Uint8ClampedArray(0) };
-        },
-        fillStyle: "",
-      });
+      element.fillRects = [];
+      let contextKind = null;
+      let contextValue = null;
+      element.getContext = (kind, options) => {
+        if (contextKind && contextKind !== kind) return null;
+        if (kind === "webgl2") {
+          if (!webgl2) return null;
+          contextKind = kind;
+          contextValue = webgl2.gl;
+          webgl2.calls.contextOptions = options;
+          return contextValue;
+        }
+        if (kind !== "2d" || !canvas2d) return null;
+        if (!contextValue) {
+          contextKind = kind;
+          contextValue = {
+            clearRect() {},
+            drawImage() {},
+            fillRect(...rect) {
+              element.drawCalls += 1;
+              element.fillRects.push({
+                rect,
+                alpha: this.globalAlpha,
+                composite: this.globalCompositeOperation,
+              });
+            },
+            getImageData() {
+              return { data: analysisFixture?.pixels ?? new Uint8ClampedArray(0) };
+            },
+            fillStyle: "",
+            globalAlpha: 1,
+            globalCompositeOperation: "source-over",
+          };
+        }
+        return contextValue;
+      };
+      element.contextKind = () => contextKind;
     }
     return element;
   };
@@ -254,32 +583,54 @@ function createFixture(theme, {
     documentElement: root,
     head: root,
     body,
+    hidden: fixtureHidden,
     createElement,
+    addEventListener(type, callback) {
+      if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+      documentListeners.get(type).add(callback);
+    },
+    removeEventListener(type, callback) {
+      documentListeners.get(type)?.delete(callback);
+    },
+    dispatchEvent(event) {
+      for (const callback of documentListeners.get(event.type) ?? []) callback(event);
+    },
     getElementById(id) { return nodes.get(id) ?? null; },
     querySelector(selector) {
       if (selector === "main.main-surface" || selector === "main") return shellMain;
+      if (selector === ".composer-surface-chrome") return composerNode;
+      if (selector === ".thread-scroll-container" || selector === "[role='main']") {
+        return contentNode;
+      }
       return null;
     },
     querySelectorAll(selector) {
       if (selector.startsWith("#")) {
-        const node = nodes.get(selector.slice(1));
-        return node ? [node] : [];
+        const id = selector.slice(1);
+        return [...connectedNodes].filter((node) => node.id === id && node.isConnected);
       }
       return [];
     },
-  };
-  const mediaQuery = {
-    matches: false,
-    addEventListener() {},
-    removeEventListener() {},
   };
   const revokedUrls = [];
   const window = {
     addEventListener() {},
     removeEventListener() {},
-    matchMedia() {
-      mediaQuery.matches = fixtureShell === "dark";
-      return mediaQuery;
+    matchMedia(query) {
+      if (!mediaQueries.has(query)) {
+        const listeners = new Set();
+        mediaQueries.set(query, {
+          media: query,
+          get matches() {
+            return query.includes("prefers-reduced-motion")
+              ? reducedMotion : fixtureShell === "dark";
+          },
+          addEventListener(_type, callback) { listeners.add(callback); },
+          removeEventListener(_type, callback) { listeners.delete(callback); },
+          listenerCount() { return listeners.size; },
+        });
+      }
+      return mediaQueries.get(query);
     },
   };
   if (analysisCache) window.__CODEX_DREAM_SKIN_ANALYSIS_CACHE__ = analysisCache;
@@ -335,9 +686,10 @@ function createFixture(theme, {
     },
     clearTimeout(id) { timers.delete(id); },
     cancelAnimationFrame() {},
-    innerWidth: 1280,
-    innerHeight: 800,
-    devicePixelRatio: 1,
+    performance: { now: () => clockMs },
+    innerWidth,
+    innerHeight,
+    devicePixelRatio,
   };
   if (animationFrame) {
     context.requestAnimationFrame = (callback) => {
@@ -364,10 +716,11 @@ function createFixture(theme, {
       timer.callback();
     }
   };
-  const flushAnimationFrames = () => {
+  const flushAnimationFrames = (timestamp = clockMs + 16.667) => {
+    clockMs = timestamp;
     const pending = [...animationFrames.entries()];
     animationFrames.clear();
-    for (const [, callback] of pending) callback(16.667);
+    for (const [, callback] of pending) callback(timestamp);
   };
 
   return {
@@ -375,10 +728,17 @@ function createFixture(theme, {
     attributes,
     body,
     bodyAttributes,
+    connectedNodes,
+    composerNode,
+    contentNode,
     context,
+    createdCanvases,
+    document,
+    documentListeners,
     flushTimers,
     flushAnimationFrames,
     nodes,
+    mediaQueries,
     observers,
     payload: payloadFor(theme),
     payloadFor,
@@ -389,6 +749,16 @@ function createFixture(theme, {
     shellBox,
     timers,
     window,
+    setClock(value) { clockMs = Number(value); },
+    setHidden(value) {
+      fixtureHidden = Boolean(value);
+      document.hidden = fixtureHidden;
+    },
+    setViewport({ width, height, pixelRatio = context.devicePixelRatio }) {
+      context.innerWidth = width;
+      context.innerHeight = height;
+      context.devicePixelRatio = pixelRatio;
+    },
     setNativeShell(value) { fixtureShell = value; },
   };
 }
@@ -593,6 +963,499 @@ const audioFrame = (sequence, overrides = {}) => ({
   ...overrides,
 });
 
+const assertArrayClose = (actual, expected, message, tolerance = 1e-5) => {
+  assert.equal(actual?.length, expected.length, message);
+  for (let index = 0; index < expected.length; index += 1) {
+    assert.ok(Math.abs(actual[index] - expected[index]) < tolerance,
+      `${message}: index ${index} expected ${expected[index]}, received ${actual[index]}`);
+  }
+};
+
+const voxelGL = createFakeWebGL();
+const voxelFixture = createFixture({
+  id: "audio-voxel-webgl2",
+  appearance: "dark",
+  art: { safeArea: "center", taskMode: "ambient" },
+  shader: "SENTINEL_MUST_NOT_REACH_GLSL",
+}, {
+  animationFrame: true,
+  webgl2: voxelGL,
+  innerWidth: 1920,
+  innerHeight: 1080,
+  devicePixelRatio: 2,
+  composerRect: { left: 720, top: 780, width: 720, height: 180 },
+  contentRect: { left: 480, top: 120, width: 1200, height: 720 },
+  artSafe: "center",
+});
+vm.runInNewContext(voxelFixture.payload, voxelFixture.context);
+const voxelState = voxelFixture.window.__CODEX_DREAM_SKIN_STATE__;
+assert.equal(voxelState.audio.snapshot().active, false);
+
+assert.equal(voxelState.audio.push(audioFrame(1), { fps: 30 }).backend, "webgl2");
+assert.equal(voxelState.audio.push(audioFrame(2), { fps: 30 }).replaced, true);
+assert.equal(voxelState.audio.push(audioFrame(3), { fps: 30 }).replaced, true);
+assert.equal(voxelFixture.animationFrames.size, 1, "Voxel pushes must keep one latest-only RAF.");
+const voxelCanvas = voxelFixture.nodes.get("codex-dream-skin-audio");
+assert.equal(voxelCanvas.contextKind(), "webgl2");
+assert.equal(voxelCanvas.getAttribute("aria-hidden"), "true");
+assert.equal(voxelCanvas.tabIndex, -1);
+assert.equal(voxelCanvas.style.getPropertyValue("position"), "fixed");
+assert.equal(voxelCanvas.style.getPropertyValue("inset"), "0");
+assert.equal(voxelCanvas.style.getPropertyValue("pointer-events"), "none");
+assert.equal(voxelCanvas.style.getPropertyValue("user-select"), "none");
+assert.equal(voxelCanvas.style.getPropertyValue("contain"), "strict");
+assert.equal(voxelGL.calls.contextOptions.antialias, false);
+assert.equal(voxelGL.calls.contextOptions.stencil, false);
+assert.equal(voxelGL.calls.contextOptions.premultipliedAlpha, true);
+assert.equal(voxelGL.calls.contextOptions.preserveDrawingBuffer, false);
+assert.equal(voxelGL.calls.shaderSources.length, 2);
+for (const source of voxelGL.calls.shaderSources) {
+  assert.ok(source.startsWith("#version 300 es"));
+  assert.doesNotMatch(source, /SENTINEL_MUST_NOT_REACH_GLSL/);
+}
+assert.equal(voxelGL.resources.live.shaders.size, 0,
+  "Linked shaders must be released after setup.");
+assert.equal(voxelGL.resources.live.programs.size, 1);
+assert.equal(voxelGL.resources.live.vertexArrays.size, 1);
+assert.equal(voxelGL.resources.live.buffers.size, 2);
+
+voxelFixture.flushAnimationFrames(33.334);
+let voxelSnapshot = voxelState.audio.snapshot();
+assert.equal(voxelSnapshot.renderer.backend, "webgl2");
+assert.equal(voxelSnapshot.renderer.columns, 48);
+assert.equal(voxelSnapshot.renderer.rows, 18);
+assert.equal(voxelSnapshot.renderer.instanceCapacity, 864);
+assert.equal(voxelSnapshot.metrics.accepted, 3);
+assert.equal(voxelSnapshot.metrics.drawn, 1);
+assert.equal(voxelSnapshot.metrics.renderDropped, 2);
+assert.equal(voxelSnapshot.metrics.lastDrawnSequence, 3);
+assert.ok(voxelSnapshot.renderer.energy > 0 && voxelSnapshot.renderer.energy < 0.4);
+const expectedDrawTuple = [voxelGL.gl.TRIANGLES, 0, 36, 864];
+assert.deepEqual(
+  voxelGL.calls.draws.map(({ tuple }) => tuple),
+  [expectedDrawTuple, expectedDrawTuple],
+  "Each visual frame must issue the main and glow instanced passes.",
+);
+assert.equal(voxelGL.calls.bufferData.length, 2, "GPU buffers must allocate only during setup.");
+const instanceAllocation = voxelGL.calls.bufferData.find(({ usage }) => (
+  usage === voxelGL.gl.DYNAMIC_DRAW
+));
+assert.equal(instanceAllocation.bytes, 864 * 6 * 4);
+assert.equal(voxelGL.calls.bufferSubData.length, 1);
+assert.equal(voxelGL.calls.bufferSubData[0].values.length, 864 * 6);
+assert.equal(voxelGL.calls.bufferSubData[0].buffer, instanceAllocation.buffer);
+assert.equal(voxelGL.calls.bufferSubData[0].allocationBytes, 864 * 6 * 4);
+assert.equal(voxelGL.calls.bufferSubData[0].end, 864 * 6 * 4);
+assert.equal(voxelGL.calls.bufferSubData[0].outOfBounds, false);
+assert.deepEqual(voxelGL.calls.bufferOverruns, []);
+assert.ok(voxelGL.calls.draws.every(({ program, vertexArray, arrayBuffer }) => (
+  voxelGL.resources.live.programs.has(program)
+    && voxelGL.resources.live.vertexArrays.has(vertexArray)
+    && arrayBuffer === instanceAllocation.buffer
+)));
+assert.equal(voxelGL.resources.state.currentProgram, voxelGL.calls.draws.at(-1).program);
+assert.equal(voxelGL.resources.state.currentVertexArray, null,
+  "The renderer must unbind its VAO after each frame.");
+assert.equal(voxelGL.resources.state.boundArrayBuffer, instanceAllocation.buffer);
+assert.deepEqual(voxelGL.calls.blendFuncSeparate, [
+  [voxelGL.gl.ONE, voxelGL.gl.ONE_MINUS_SRC_ALPHA, voxelGL.gl.ONE, voxelGL.gl.ONE_MINUS_SRC_ALPHA],
+  [voxelGL.gl.ONE, voxelGL.gl.ONE, voxelGL.gl.ONE, voxelGL.gl.ONE_MINUS_SRC_ALPHA],
+]);
+assert.equal(voxelCanvas.width, 1600);
+assert.equal(voxelCanvas.height, 900);
+assert.deepEqual(voxelGL.calls.viewports.at(-1), [0, 0, 1600, 900]);
+assertArrayClose(voxelGL.calls.uniforms.get("uResolution"), [1600, 900], "Resolution uniform");
+assert.equal(voxelGL.calls.uniforms.get("uMainStart"), 280 / 1920);
+assertArrayClose(
+  voxelGL.calls.uniforms.get("uComposer"),
+  [720 / 1920, 120 / 1080, 1440 / 1920, 300 / 1080],
+  "Composer quiet-zone uniform",
+);
+assertArrayClose(
+  voxelGL.calls.uniforms.get("uContent"),
+  [480 / 1920, 240 / 1080, 1680 / 1920, 960 / 1080],
+  "Content quiet-zone uniform",
+);
+assert.equal(voxelFixture.attributes.get("data-dream-art-safe"), "center");
+assert.equal(voxelGL.calls.uniforms.get("uSafeMode"), 0);
+
+voxelState.audio.push(audioFrame(4, {
+  rms: 1,
+  peak: 1,
+  bass: 1,
+  mid: 1,
+  treble: 1,
+  beat: true,
+  bands: Array(64).fill(1),
+}), { fps: 30 });
+voxelFixture.flushAnimationFrames(66.668);
+const attackSnapshot = voxelState.audio.snapshot();
+assert.ok(attackSnapshot.renderer.energy > voxelSnapshot.renderer.energy);
+assert.ok(attackSnapshot.renderer.energy < 1, "Brightness must not jump from minimum to maximum.");
+assert.ok(attackSnapshot.renderer.beatPulse <= 0.1, "Beat pulse must stay flash-bounded.");
+assert.equal(voxelGL.calls.bufferData.length, 2, "Frames must not reallocate GPU buffers.");
+assert.equal(voxelGL.calls.bufferSubData.length, 2);
+assert.equal(voxelGL.calls.bufferSubData[0].data, voxelGL.calls.bufferSubData[1].data,
+  "The fixed instance typed array must be reused.");
+assert.ok(voxelGL.calls.bufferSubData.every(({ buffer, outOfBounds }) => (
+  buffer === instanceAllocation.buffer && !outOfBounds
+)));
+
+voxelFixture.setHidden(true);
+voxelFixture.document.dispatchEvent({ type: "visibilitychange" });
+assert.equal(voxelState.audio.push(audioFrame(5), { fps: 30 }).accepted, true);
+assert.equal(voxelFixture.animationFrames.size, 0, "Hidden documents must not schedule GPU draws.");
+voxelFixture.setHidden(false);
+voxelFixture.document.dispatchEvent({ type: "visibilitychange" });
+assert.equal(voxelFixture.animationFrames.size, 1);
+voxelFixture.flushAnimationFrames(100.002);
+assert.equal(voxelState.audio.snapshot().metrics.lastDrawnSequence, 5);
+
+let contextLossPrevented = false;
+const oldWebGLDrawCount = voxelGL.calls.draws.length;
+voxelCanvas.dispatchEvent({
+  type: "webglcontextlost",
+  preventDefault() { contextLossPrevented = true; },
+});
+assert.equal(contextLossPrevented, true);
+assert.equal(voxelCanvas.isConnected, false);
+assert.equal(voxelCanvas.listenerCount("webglcontextlost"), 0);
+assert.equal(voxelState.audio.snapshot().renderer.backend, "canvas2d");
+assert.equal(voxelState.audio.push(audioFrame(5), { fps: 30 }).accepted, false,
+  "Context loss must not reset the accepted sequence floor.");
+assert.equal(voxelState.audio.push(audioFrame(6), { fps: 30 }).backend, "canvas2d");
+const fallbackCanvas = voxelFixture.nodes.get("codex-dream-skin-audio");
+assert.equal(fallbackCanvas.contextKind(), "2d");
+assert.equal(voxelFixture.document.querySelectorAll("#codex-dream-skin-audio").length, 1);
+voxelFixture.flushAnimationFrames(133.336);
+const fallbackSnapshot = voxelState.audio.snapshot();
+assert.equal(fallbackCanvas.drawCalls, 68,
+  "Canvas2D fallback must render 64 bands plus four readability masks.");
+const fallbackMasks = fallbackCanvas.fillRects.slice(-4);
+assert.deepEqual(fallbackMasks.map(({ composite }) => composite),
+  Array(4).fill("destination-out"));
+assert.deepEqual(fallbackMasks.map(({ alpha }) => alpha), [0.78, 0.82, 0.38, 0.32]);
+assertArrayClose(fallbackMasks[0].rect, [0, 0, 280 / 1920 * 1600, 900],
+  "Canvas2D sidebar quiet-zone mask", 1e-4);
+assertArrayClose(fallbackMasks[1].rect, [600, 650, 600, 150],
+  "Canvas2D composer quiet-zone mask", 1e-4);
+assertArrayClose(fallbackMasks[2].rect, [400, 100, 1000, 600],
+  "Canvas2D content quiet-zone mask", 1e-4);
+assertArrayClose(fallbackMasks[3].rect, [352, 0, 896, 900],
+  "Canvas2D safe-area mask", 1e-4);
+assert.equal(voxelGL.calls.draws.length, oldWebGLDrawCount,
+  "A disposed WebGL context must never draw after fallback.");
+assert.equal(fallbackSnapshot.metrics.accepted, 6);
+assert.equal(fallbackSnapshot.metrics.rejected, 1);
+assert.equal(fallbackSnapshot.metrics.lastAcceptedSequence, 6);
+assert.equal(fallbackSnapshot.metrics.lastDrawnSequence, 6);
+assert.equal(fallbackSnapshot.metrics.contextLosses, 1);
+assert.equal(fallbackSnapshot.metrics.webglFailures, 0);
+assert.equal(voxelGL.calls.deletedBuffers, 2);
+assert.equal(voxelGL.calls.deletedPrograms, 1);
+assert.equal(voxelGL.calls.deletedVertexArrays, 1);
+assert.equal(voxelGL.calls.deletedShaders, 2);
+assert.equal(voxelGL.resources.live.buffers.size, 0);
+assert.equal(voxelGL.resources.live.programs.size, 0);
+assert.equal(voxelGL.resources.live.vertexArrays.size, 0);
+assert.equal(voxelGL.resources.live.shaders.size, 0);
+
+assert.equal(voxelState.audio.stop(), true);
+assert.equal(voxelFixture.nodes.has("codex-dream-skin-audio"), false);
+assert.equal(voxelFixture.animationFrames.size, 0);
+assert.equal(voxelFixture.timers.size, 0);
+assert.equal(voxelFixture.documentListeners.get("visibilitychange")?.size ?? 0, 0);
+assert.equal(
+  voxelFixture.mediaQueries.get("(prefers-reduced-motion: reduce)").listenerCount(),
+  0,
+);
+assert.equal(voxelState.cleanup(), true);
+
+const decayGL = createFakeWebGL();
+const decayFixture = createFixture({
+  id: "audio-voxel-natural-decay",
+  appearance: "dark",
+  art: { safeArea: "none", taskMode: "ambient" },
+}, { animationFrame: true, webgl2: decayGL });
+vm.runInNewContext(decayFixture.payload, decayFixture.context);
+const decayState = decayFixture.window.__CODEX_DREAM_SKIN_STATE__;
+decayState.audio.push(audioFrame(1, {
+  rms: 1,
+  peak: 1,
+  bass: 1,
+  mid: 1,
+  treble: 1,
+  beat: true,
+  bands: Array(64).fill(1),
+}), { fps: 30 });
+decayFixture.flushAnimationFrames(33.334);
+const decayAttack = decayState.audio.snapshot().renderer.energy;
+assert.ok(decayAttack > 0);
+assert.equal(decayFixture.animationFrames.size, 1,
+  "Residual energy must retain one bounded decay RAF without a new input frame.");
+decayFixture.flushAnimationFrames(333.334);
+const decayMiddle = decayState.audio.snapshot().renderer.energy;
+assert.ok(decayMiddle > 0 && decayMiddle < decayAttack,
+  "Silence must decay naturally after 300 ms without a synthetic zero frame.");
+decayFixture.flushAnimationFrames(800);
+const decayEnd = decayState.audio.snapshot();
+assert.equal(decayEnd.renderer.energy, 0,
+  "Silence must settle to ambient by 800 ms without a new input frame.");
+assert.equal(decayFixture.animationFrames.size, 0);
+assert.equal(decayFixture.timers.size, 0);
+decayState.cleanup();
+
+const bassDecayGL = createFakeWebGL();
+const bassDecayFixture = createFixture({
+  id: "audio-voxel-bass-decay",
+  appearance: "dark",
+  art: { safeArea: "none", taskMode: "ambient" },
+}, { animationFrame: true, webgl2: bassDecayGL });
+vm.runInNewContext(bassDecayFixture.payload, bassDecayFixture.context);
+const bassDecayState = bassDecayFixture.window.__CODEX_DREAM_SKIN_STATE__;
+bassDecayState.audio.push(audioFrame(1, {
+  rms: 0,
+  peak: 0,
+  bass: 1,
+  mid: 0,
+  treble: 0,
+  beat: false,
+  bands: Array(64).fill(0),
+}), { fps: 30 });
+bassDecayFixture.flushAnimationFrames(33.334);
+const bassAttack = bassDecayGL.calls.uniforms.get("uFeatures")[1];
+assert.ok(bassAttack > 0);
+assert.equal(bassDecayFixture.animationFrames.size, 1,
+  "Bass-only energy and its history must retain the decay loop.");
+bassDecayFixture.flushAnimationFrames(333.334);
+const bassRelease = bassDecayGL.calls.uniforms.get("uFeatures")[1];
+assert.ok(bassRelease > 0 && bassRelease < bassAttack);
+bassDecayFixture.flushAnimationFrames(800);
+assert.equal(bassDecayGL.calls.uniforms.get("uFeatures")[1], 0);
+assert.equal(bassDecayFixture.animationFrames.size, 0);
+bassDecayState.cleanup();
+
+const staleGL = createFakeWebGL();
+const staleFixture = createFixture({
+  id: "audio-voxel-hidden-stale",
+  appearance: "dark",
+  art: { safeArea: "none", taskMode: "ambient" },
+}, { animationFrame: true, webgl2: staleGL });
+vm.runInNewContext(staleFixture.payload, staleFixture.context);
+const staleState = staleFixture.window.__CODEX_DREAM_SKIN_STATE__;
+staleState.audio.push(audioFrame(1), { fps: 30 });
+staleFixture.setHidden(true);
+staleFixture.document.dispatchEvent({ type: "visibilitychange" });
+assert.equal(staleFixture.animationFrames.size, 0);
+staleFixture.setClock(600);
+staleFixture.setHidden(false);
+staleFixture.document.dispatchEvent({ type: "visibilitychange" });
+staleFixture.flushAnimationFrames(600);
+const staleSnapshot = staleState.audio.snapshot();
+assert.equal(staleGL.calls.draws.length, 0,
+  "A frame hidden for more than 500 ms must not be replayed.");
+assert.equal(staleSnapshot.metrics.drawn, 0);
+assert.equal(staleSnapshot.metrics.renderDropped, 1);
+assert.equal(staleSnapshot.metrics.lastDrawnSequence, null);
+assert.equal(staleFixture.animationFrames.size, 0);
+staleState.cleanup();
+
+for (const failure of [
+  createFakeWebGL({ compile: false }),
+  createFakeWebGL({ link: false }),
+]) {
+  const failedFixture = createFixture({
+    id: "audio-voxel-failed-gl",
+    appearance: "dark",
+    art: { safeArea: "none", taskMode: "ambient" },
+  }, { animationFrame: true, webgl2: failure });
+  vm.runInNewContext(failedFixture.payload, failedFixture.context);
+  const failedState = failedFixture.window.__CODEX_DREAM_SKIN_STATE__;
+  assert.equal(failedState.audio.push(audioFrame(1), { fps: 30 }).backend, "canvas2d");
+  assert.equal(failedState.audio.snapshot().renderer.backend, "canvas2d");
+  assert.equal(failedFixture.createdCanvases.length, 2,
+    "A failed WebGL context must be replaced before requesting Canvas2D.");
+  assert.equal(failedFixture.createdCanvases[0].contextKind(), "webgl2");
+  assert.equal(failedFixture.createdCanvases[0].isConnected, false);
+  assert.equal(failedFixture.createdCanvases[1].contextKind(), "2d");
+  assert.equal(failedFixture.document.querySelectorAll("#codex-dream-skin-audio").length, 1);
+  assert.equal(failure.resources.live.shaders.size, 0);
+  assert.equal(failure.resources.live.programs.size, 0);
+  assert.equal(failure.resources.live.vertexArrays.size, 0);
+  assert.equal(failure.resources.live.buffers.size, 0);
+  failedState.audio.stop();
+}
+
+const staticFixture = createFixture({
+  id: "audio-voxel-static-fallback",
+  appearance: "dark",
+  art: { safeArea: "none", taskMode: "ambient" },
+}, { animationFrame: true, canvas2d: false });
+vm.runInNewContext(staticFixture.payload, staticFixture.context);
+const staticState = staticFixture.window.__CODEX_DREAM_SKIN_STATE__;
+const staticPush = staticState.audio.push(audioFrame(1), { fps: 30 });
+assert.equal(staticPush.accepted, true);
+assert.equal(staticPush.backend, "static");
+assert.equal(staticState.audio.snapshot().renderer.backend, "static");
+assert.equal(staticState.audio.snapshot().active, false);
+assert.equal(staticFixture.document.querySelectorAll("#codex-dream-skin-audio").length, 0);
+assert.equal(staticState.audio.push(audioFrame(2), { fps: 30 }).accepted, true,
+  "Static mode must continue acknowledging valid feature frames.");
+assert.equal(staticFixture.animationFrames.size, 0);
+assert.equal(staticFixture.timers.size, 0);
+assert.equal(staticFixture.documentListeners.get("visibilitychange")?.size ?? 0, 0,
+  "Static fallback must release its visibility listener immediately.");
+assert.equal(
+  staticFixture.mediaQueries.get("(prefers-reduced-motion: reduce)").listenerCount(),
+  0,
+  "Static fallback must release its reduced-motion listener immediately.",
+);
+staticState.cleanup();
+
+const reducedGL = createFakeWebGL();
+const reducedFixture = createFixture({
+  id: "audio-voxel-reduced-motion",
+  appearance: "dark",
+  art: { safeArea: "none", taskMode: "ambient" },
+}, {
+  animationFrame: true,
+  webgl2: reducedGL,
+  reducedMotion: true,
+});
+vm.runInNewContext(reducedFixture.payload, reducedFixture.context);
+const reducedState = reducedFixture.window.__CODEX_DREAM_SKIN_STATE__;
+reducedState.audio.push(audioFrame(1, { beat: true }), { fps: 30 });
+reducedFixture.flushAnimationFrames(16.667);
+assert.equal(reducedState.audio.snapshot().renderer.reducedMotion, true);
+assert.ok(reducedState.audio.snapshot().renderer.beatPulse <= 0.02);
+assert.equal(reducedGL.calls.uniforms.get("uMotion"), 0);
+reducedState.audio.push(audioFrame(2, { beat: true }), { fps: 30 });
+reducedFixture.flushAnimationFrames(50);
+assert.equal(reducedGL.calls.draws.length, 2,
+  "Reduced motion must cap the visual cadence at 10 FPS.");
+assert.equal(reducedFixture.animationFrames.size, 1,
+  "An early vsync must retain one RAF recheck instead of slipping a cadence deadline.");
+assert.equal(reducedFixture.timers.size, 0);
+reducedFixture.flushAnimationFrames(83.334);
+assert.equal(reducedGL.calls.draws.length, 2);
+assert.equal(reducedFixture.animationFrames.size, 1);
+reducedFixture.flushAnimationFrames(116.667);
+assert.equal(reducedGL.calls.draws.length, 4,
+  "The delayed reduced-motion frame must eventually draw exactly once.");
+assert.equal(reducedState.audio.snapshot().metrics.lastDrawnSequence, 2);
+assert.deepEqual(
+  reducedGL.calls.draws.slice(2).map(({ tuple }) => tuple),
+  [
+    [reducedGL.gl.TRIANGLES, 0, 36, 864],
+    [reducedGL.gl.TRIANGLES, 0, 36, 864],
+  ],
+);
+reducedState.audio.stop();
+assert.equal(reducedFixture.animationFrames.size, 0);
+assert.equal(reducedFixture.timers.size, 0);
+assert.equal(
+  reducedFixture.mediaQueries.get("(prefers-reduced-motion: reduce)").listenerCount(),
+  0,
+);
+assert.equal(reducedFixture.documentListeners.get("visibilitychange")?.size ?? 0, 0);
+
+const rebuildGL = createFakeWebGL();
+const rebuildFixture = createFixture({
+  id: "audio-voxel-rebuild",
+  appearance: "dark",
+  art: { safeArea: "right", taskMode: "ambient" },
+}, { animationFrame: true, webgl2: rebuildGL });
+vm.runInNewContext(rebuildFixture.payload, rebuildFixture.context);
+const rebuildState = rebuildFixture.window.__CODEX_DREAM_SKIN_STATE__;
+assert.equal(rebuildState.audio.push(audioFrame(1), { fps: 30 }).backend, "webgl2");
+rebuildFixture.flushAnimationFrames(33.334);
+const removedCanvas = rebuildFixture.nodes.get("codex-dream-skin-audio");
+assert.equal(rebuildState.audio.snapshot().metrics.lastDrawnSequence, 1);
+removedCanvas.remove();
+assert.equal(rebuildFixture.nodes.has("codex-dream-skin-audio"), false);
+const rebuiltPush = rebuildState.audio.push(audioFrame(2), { fps: 30 });
+assert.equal(rebuiltPush.accepted, true);
+assert.equal(rebuiltPush.backend, "webgl2");
+const rebuiltCanvas = rebuildFixture.nodes.get("codex-dream-skin-audio");
+assert.notEqual(rebuiltCanvas, removedCanvas,
+  "The next push must replace an externally removed canvas.");
+assert.equal(rebuiltCanvas.contextKind(), "webgl2");
+assert.equal(rebuildFixture.document.querySelectorAll("#codex-dream-skin-audio").length, 1);
+assert.equal(rebuildGL.calls.deletedBuffers, 2,
+  "Rebuilding must dispose the first canvas GPU buffers exactly once.");
+assert.equal(rebuildGL.calls.deletedPrograms, 1);
+assert.equal(rebuildGL.calls.deletedVertexArrays, 1);
+assert.equal(rebuildGL.resources.live.buffers.size, 2);
+assert.equal(rebuildGL.resources.live.programs.size, 1);
+assert.equal(rebuildGL.resources.live.vertexArrays.size, 1);
+rebuildFixture.flushAnimationFrames(66.668);
+const rebuiltSnapshot = rebuildState.audio.snapshot();
+assert.equal(rebuiltSnapshot.metrics.accepted, 2);
+assert.equal(rebuiltSnapshot.metrics.lastAcceptedSequence, 2);
+assert.equal(rebuiltSnapshot.metrics.lastDrawnSequence, 2,
+  "Canvas recovery must preserve sequence continuity.");
+assert.equal(rebuildGL.calls.draws.length, 4);
+assert.equal(rebuildGL.calls.bufferData.length, 4,
+  "Each WebGL generation must allocate exactly two buffers during setup.");
+const deletionCountsBeforeStop = {
+  buffers: rebuildGL.calls.deletedBuffers,
+  programs: rebuildGL.calls.deletedPrograms,
+  shaders: rebuildGL.calls.deletedShaders,
+  vertexArrays: rebuildGL.calls.deletedVertexArrays,
+};
+assert.equal(rebuildState.audio.stop(), true);
+assert.deepEqual({
+  buffers: rebuildGL.calls.deletedBuffers,
+  programs: rebuildGL.calls.deletedPrograms,
+  shaders: rebuildGL.calls.deletedShaders,
+  vertexArrays: rebuildGL.calls.deletedVertexArrays,
+}, {
+  buffers: deletionCountsBeforeStop.buffers + 2,
+  programs: deletionCountsBeforeStop.programs + 1,
+  shaders: deletionCountsBeforeStop.shaders,
+  vertexArrays: deletionCountsBeforeStop.vertexArrays + 1,
+});
+const deletionCountsAfterStop = {
+  buffers: rebuildGL.calls.deletedBuffers,
+  programs: rebuildGL.calls.deletedPrograms,
+  shaders: rebuildGL.calls.deletedShaders,
+  vertexArrays: rebuildGL.calls.deletedVertexArrays,
+};
+assert.equal(rebuildState.audio.stop(), true);
+assert.deepEqual({
+  buffers: rebuildGL.calls.deletedBuffers,
+  programs: rebuildGL.calls.deletedPrograms,
+  shaders: rebuildGL.calls.deletedShaders,
+  vertexArrays: rebuildGL.calls.deletedVertexArrays,
+}, deletionCountsAfterStop, "A second stop must not delete any GPU resource twice.");
+assert.equal(rebuildGL.resources.live.buffers.size, 0);
+assert.equal(rebuildGL.resources.live.programs.size, 0);
+assert.equal(rebuildGL.resources.live.shaders.size, 0);
+assert.equal(rebuildGL.resources.live.vertexArrays.size, 0);
+assert.equal(rebuildGL.resources.allocations.size, 0);
+assert.equal(rebuildGL.resources.state.currentProgram, null);
+assert.equal(rebuildGL.resources.state.currentVertexArray, null);
+assert.equal(rebuildGL.resources.state.boundArrayBuffer, null);
+assert.equal(rebuildGL.resources.deleted.buffers.size, 4);
+assert.equal(rebuildGL.resources.deleted.programs.size, 2);
+assert.equal(rebuildGL.resources.deleted.shaders.size, 4);
+assert.equal(rebuildGL.resources.deleted.vertexArrays.size, 2);
+assert.equal(rebuildFixture.animationFrames.size, 0);
+assert.equal(rebuildFixture.timers.size, 0);
+assert.equal(rebuildFixture.documentListeners.get("visibilitychange")?.size ?? 0, 0);
+assert.equal(
+  rebuildFixture.mediaQueries.get("(prefers-reduced-motion: reduce)").listenerCount(),
+  0,
+);
+assert.equal(rebuildFixture.document.querySelectorAll("#codex-dream-skin-audio").length, 0);
+assert.equal(rebuildState.cleanup(), true);
+assert.deepEqual({
+  buffers: rebuildGL.calls.deletedBuffers,
+  programs: rebuildGL.calls.deletedPrograms,
+  shaders: rebuildGL.calls.deletedShaders,
+  vertexArrays: rebuildGL.calls.deletedVertexArrays,
+}, deletionCountsAfterStop, "Cleanup after stop must remain resource-idempotent.");
+
 const audioFixture = createFixture({
   id: "audio-push-contract",
   appearance: "dark",
@@ -646,7 +1509,8 @@ for (const invalid of [
 const rejected = firstAudioState.audio.snapshot();
 assert.equal(rejected.metrics.rejected, 6);
 assert.equal(rejected.metrics.accepted, 3);
-assert.equal(audioFixture.animationFrames.size, 0);
+assert.equal(audioFixture.animationFrames.size, 1,
+  "Invalid frames must not duplicate the one bounded silence-decay RAF.");
 
 firstAudioState.audio.push(audioFrame(4), { fps: 30 });
 assert.equal(audioFixture.animationFrames.size, 1);

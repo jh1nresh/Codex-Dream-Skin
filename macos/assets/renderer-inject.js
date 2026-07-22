@@ -65,7 +65,7 @@
     return URL.createObjectURL(new Blob([bytes], { type: mime }));
   })();
 
-  try { previous?.audio?.stop?.(); } catch {}
+  try { previous?.audio?.stop?.({ retire: true }); } catch {}
   if (previous?.observer) previous.observer.disconnect();
   if (previous?.rootObserver) previous.rootObserver.disconnect();
   if (previous?.resizeObserver) previous.resizeObserver.disconnect();
@@ -635,6 +635,7 @@
       chrome.dataset.dreamShell = shell;
       metrics.attributeWrites += 1;
     }
+    audio?.markLayoutDirty?.();
   };
 
   const ensure = ({ root: rootPass = true, route = true, layout = true } = {}) => {
@@ -647,17 +648,57 @@
   };
 
   const createAudioController = () => {
+    const BAND_COUNT = 64;
+    const GRID_COLUMNS = 48;
+    const HISTORY_ROWS = 18;
+    const INSTANCE_STRIDE = 6;
+    const INSTANCE_COUNT = GRID_COLUMNS * HISTORY_ROWS;
+    const STALE_FRAME_MS = 500;
+    const SILENCE_DECAY_MS = 800;
     const allowedFrameKeys = new Set([
       "type", "protocolVersion", "sequence", "monotonicMs", "rms", "peak",
       "bass", "mid", "treble", "beat", "bands",
     ]);
+    const smoothedBands = new Float32Array(BAND_COUNT);
+    const history = new Float32Array(INSTANCE_COUNT);
+    const instanceData = new Float32Array(INSTANCE_COUNT * INSTANCE_STRIDE);
+    const silentBands = new Float32Array(BAND_COUNT);
+    const view = new Float32Array(16);
+    const projection = new Float32Array(16);
+    const viewProjection = new Float32Array(16);
+    const composerRect = new Float32Array([0.34, 0.02, 0.86, 0.20]);
+    const contentRect = new Float32Array([0.27, 0.18, 0.93, 0.91]);
     let canvas = null;
-    let context = null;
+    let webgl = null;
+    let context2d = null;
+    let backend = "idle";
     let latest = null;
     let scheduledFrame = null;
     let scheduledTimer = null;
     let fps = 30;
     let lastAcceptedSequence = 0;
+    let lastAcceptedMonotonicMs = -1;
+    let lastRenderAt = 0;
+    let lastInputAt = 0;
+    let hasInput = false;
+    let historyHead = 0;
+    let layoutDirty = true;
+    let reducedMotion = false;
+    let retired = false;
+    let motionQuery = null;
+    let motionHandler = null;
+    let visibilityHandler = null;
+    let lifecycleActive = false;
+    let mainStart = 0.2;
+    let safeMode = 2;
+    const features = {
+      rms: 0,
+      peak: 0,
+      bass: 0,
+      mid: 0,
+      treble: 0,
+      beatPulse: 0,
+    };
     const audioMetrics = {
       received: 0,
       accepted: 0,
@@ -668,19 +709,36 @@
       lastDrawnSequence: null,
       queueLatencyTotalMs: 0,
       queueLatencyMaxMs: 0,
+      queueLatencySamples: 0,
+      webglFailures: 0,
+      contextLosses: 0,
+      backendChanges: 0,
     };
 
     const canvasCount = () => {
       if (typeof document.querySelectorAll === "function") {
-        return document.querySelectorAll(`#${AUDIO_CANVAS_ID}`).length;
+        return document.querySelectorAll("#" + AUDIO_CANVAS_ID).length;
       }
       return document.getElementById(AUDIO_CANVAS_ID) ? 1 : 0;
     };
 
-    const ensureCanvas = () => {
-      if (canvas && canvas.isConnected !== false && document.getElementById(AUDIO_CANVAS_ID) === canvas) {
-        return true;
-      }
+    const setBackend = (next) => {
+      if (backend !== next) audioMetrics.backendChanges += 1;
+      backend = next;
+    };
+
+    const validUnit = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
+    const isValidFrame = (frame) => frame && typeof frame === "object" && !Array.isArray(frame)
+      && Object.keys(frame).every((key) => allowedFrameKeys.has(key))
+      && frame.type === "features" && frame.protocolVersion === 1
+      && Number.isSafeInteger(frame.sequence) && frame.sequence > lastAcceptedSequence
+      && Number.isFinite(frame.monotonicMs) && frame.monotonicMs > lastAcceptedMonotonicMs
+      && validUnit(frame.rms) && validUnit(frame.peak) && validUnit(frame.bass)
+      && validUnit(frame.mid) && validUnit(frame.treble) && typeof frame.beat === "boolean"
+      && Array.isArray(frame.bands) && frame.bands.length === BAND_COUNT
+      && frame.bands.every(validUnit);
+
+    const makeCanvas = () => {
       document.getElementById(AUDIO_CANVAS_ID)?.remove();
       const next = document.createElement("canvas");
       next.id = AUDIO_CANVAS_ID;
@@ -694,83 +752,709 @@
       next.style.setProperty("pointer-events", "none");
       next.style.setProperty("user-select", "none");
       next.style.setProperty("contain", "strict");
-      next.style.setProperty("opacity", "0.22");
+      next.style.setProperty("opacity", "1");
+      next.style.setProperty(
+        "background",
+        "radial-gradient(ellipse at 61% 68%, rgba(64, 30, 122, .34) 0%, rgba(9, 11, 28, .28) 48%, rgba(3, 5, 13, .46) 100%)",
+      );
       const host = document.querySelector("main.main-surface") || document.body;
       if (typeof host?.prepend === "function") host.prepend(next);
       else host?.appendChild?.(next);
+      return next;
+    };
+
+    const perspectiveMatrix = (out, fovy, aspect, near, far) => {
+      const f = 1 / Math.tan(fovy / 2);
+      out.fill(0);
+      out[0] = f / aspect;
+      out[5] = f;
+      out[10] = (far + near) / (near - far);
+      out[11] = -1;
+      out[14] = (2 * far * near) / (near - far);
+      return out;
+    };
+
+    const lookAtMatrix = (out, eyeX, eyeY, eyeZ, centerX, centerY, centerZ) => {
+      let z0 = eyeX - centerX;
+      let z1 = eyeY - centerY;
+      let z2 = eyeZ - centerZ;
+      let length = Math.hypot(z0, z1, z2) || 1;
+      z0 /= length;
+      z1 /= length;
+      z2 /= length;
+      let x0 = z2;
+      let x1 = 0;
+      let x2 = -z0;
+      length = Math.hypot(x0, x1, x2) || 1;
+      x0 /= length;
+      x1 /= length;
+      x2 /= length;
+      const y0 = z1 * x2 - z2 * x1;
+      const y1 = z2 * x0 - z0 * x2;
+      const y2 = z0 * x1 - z1 * x0;
+      out[0] = x0;
+      out[1] = y0;
+      out[2] = z0;
+      out[3] = 0;
+      out[4] = x1;
+      out[5] = y1;
+      out[6] = z1;
+      out[7] = 0;
+      out[8] = x2;
+      out[9] = y2;
+      out[10] = z2;
+      out[11] = 0;
+      out[12] = -(x0 * eyeX + x1 * eyeY + x2 * eyeZ);
+      out[13] = -(y0 * eyeX + y1 * eyeY + y2 * eyeZ);
+      out[14] = -(z0 * eyeX + z1 * eyeY + z2 * eyeZ);
+      out[15] = 1;
+      return out;
+    };
+
+    const multiplyMatrix = (out, a, b) => {
+      const a00 = a[0]; const a01 = a[1]; const a02 = a[2]; const a03 = a[3];
+      const a10 = a[4]; const a11 = a[5]; const a12 = a[6]; const a13 = a[7];
+      const a20 = a[8]; const a21 = a[9]; const a22 = a[10]; const a23 = a[11];
+      const a30 = a[12]; const a31 = a[13]; const a32 = a[14]; const a33 = a[15];
+      let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3];
+      out[0] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+      out[1] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+      out[2] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+      out[3] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+      b0 = b[4]; b1 = b[5]; b2 = b[6]; b3 = b[7];
+      out[4] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+      out[5] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+      out[6] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+      out[7] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+      b0 = b[8]; b1 = b[9]; b2 = b[10]; b3 = b[11];
+      out[8] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+      out[9] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+      out[10] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+      out[11] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+      b0 = b[12]; b1 = b[13]; b2 = b[14]; b3 = b[15];
+      out[12] = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
+      out[13] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
+      out[14] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
+      out[15] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
+      return out;
+    };
+
+    const updateProjection = () => {
+      const aspect = Math.max(0.5, canvas.width / Math.max(1, canvas.height));
+      perspectiveMatrix(projection, Math.PI * 0.225, aspect, 0.1, 80);
+      lookAtMatrix(view, 0, 10.5, 15.5, 0, 1.3, -3.5);
+      multiplyMatrix(viewProjection, projection, view);
+    };
+
+    const normalizedRect = (rect, width, height, target) => {
+      if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return false;
+      target[0] = clamp(rect.left / width, 0, 1);
+      target[1] = clamp((height - rect.top - rect.height) / height, 0, 1);
+      target[2] = clamp((rect.left + rect.width) / width, 0, 1);
+      target[3] = clamp((height - rect.top) / height, 0, 1);
+      return target[2] > target[0] && target[3] > target[1];
+    };
+
+    const updateQuietZones = (width, height) => {
+      layoutDirty = false;
+      const main = document.querySelector("main.main-surface");
+      const mainRect = main?.getBoundingClientRect?.();
+      if (mainRect && Number.isFinite(mainRect.left)) {
+        mainStart = clamp(mainRect.left / width, 0, 0.48);
+      }
+      const composer = document.querySelector(".composer-surface-chrome");
+      if (!normalizedRect(composer?.getBoundingClientRect?.(), width, height, composerRect)) {
+        composerRect.set([Math.max(0.28, mainStart + 0.12), 0.02, 0.86, 0.20]);
+      }
+      const content = document.querySelector(".thread-scroll-container")
+        || document.querySelector("[role='main']");
+      if (!normalizedRect(content?.getBoundingClientRect?.(), width, height, contentRect)) {
+        contentRect.set([Math.max(0.24, mainStart + 0.06), 0.18, 0.93, 0.91]);
+      }
+      const safe = document.documentElement?.getAttribute("data-dream-art-safe") || "none";
+      safeMode = safe === "left" ? -1 : safe === "right" ? 1 : safe === "center" ? 0 : 2;
+    };
+
+    const resizeCanvas = () => {
+      const width = typeof innerWidth === "number" && innerWidth > 0 ? innerWidth : 320;
+      const height = typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : 180;
+      const pixelRatio = Math.min(
+        1.5,
+        typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1,
+      );
+      const scale = Math.min(pixelRatio, 1600 / width, 1000 / height);
+      const nextWidth = Math.max(1, Math.round(width * scale));
+      const nextHeight = Math.max(1, Math.round(height * scale));
+      const changed = canvas.width !== nextWidth || canvas.height !== nextHeight;
+      if (canvas.width !== nextWidth) canvas.width = nextWidth;
+      if (canvas.height !== nextHeight) canvas.height = nextHeight;
+      if (changed) {
+        layoutDirty = true;
+        updateProjection();
+      }
+      if (layoutDirty) updateQuietZones(width, height);
+    };
+
+    const cubeVertices = () => {
+      const faces = [
+        [[0, 0, 1], [[-0.5, 0, 0.5], [0.5, 0, 0.5], [0.5, 1, 0.5], [-0.5, 1, 0.5]]],
+        [[0, 0, -1], [[0.5, 0, -0.5], [-0.5, 0, -0.5], [-0.5, 1, -0.5], [0.5, 1, -0.5]]],
+        [[1, 0, 0], [[0.5, 0, 0.5], [0.5, 0, -0.5], [0.5, 1, -0.5], [0.5, 1, 0.5]]],
+        [[-1, 0, 0], [[-0.5, 0, -0.5], [-0.5, 0, 0.5], [-0.5, 1, 0.5], [-0.5, 1, -0.5]]],
+        [[0, 1, 0], [[-0.5, 1, 0.5], [0.5, 1, 0.5], [0.5, 1, -0.5], [-0.5, 1, -0.5]]],
+        [[0, -1, 0], [[-0.5, 0, -0.5], [0.5, 0, -0.5], [0.5, 0, 0.5], [-0.5, 0, 0.5]]],
+      ];
+      const order = [0, 1, 2, 0, 2, 3];
+      const values = [];
+      for (const [normal, corners] of faces) {
+        for (const index of order) values.push(...corners[index], ...normal);
+      }
+      return new Float32Array(values);
+    };
+
+    const vertexSource = [
+      "#version 300 es",
+      "precision highp float;",
+      "layout(location=0) in vec3 aPosition;",
+      "layout(location=1) in vec3 aNormal;",
+      "layout(location=2) in vec4 aInstance;",
+      "layout(location=3) in vec2 aMeta;",
+      "uniform mat4 uViewProjection;",
+      "uniform vec4 uFeatures;",
+      "uniform float uTime;",
+      "uniform float uMotion;",
+      "uniform float uGlow;",
+      "uniform float uViewportOffset;",
+      "out vec3 vNormal;",
+      "out float vEnergy;",
+      "out float vAge;",
+      "out float vPeak;",
+      "out float vTop;",
+      "void main(){",
+      "  float wave=sin(aMeta.x*15.0+abs(aInstance.x)*0.34+uTime*0.72)*uFeatures.z*0.38*uMotion;",
+      "  float detail=sin(aInstance.x*2.7+aMeta.x*22.0-uTime)*uFeatures.w*0.07*uMotion;",
+      "  float shell=mix(1.0,1.11,uGlow);",
+      "  vec3 local=aPosition;",
+      "  local.x*=mix(0.34,0.40,aInstance.w)*shell;",
+      "  local.z*=mix(0.46,0.54,aInstance.w)*shell;",
+      "  local.y*=aInstance.z*mix(1.0,1.055,uGlow);",
+      "  vec3 world=vec3(aInstance.x+wave+detail,-1.72,aInstance.y)+local;",
+      "  gl_Position=uViewProjection*vec4(world,1.0);",
+      "  gl_Position.x+=uViewportOffset*gl_Position.w;",
+      "  vNormal=aNormal;",
+      "  vEnergy=aInstance.w;",
+      "  vAge=aMeta.x;",
+      "  vPeak=aMeta.y;",
+      "  vTop=aPosition.y;",
+      "}",
+    ].join("\n");
+
+    const fragmentSource = [
+      "#version 300 es",
+      "precision highp float;",
+      "in vec3 vNormal;",
+      "in float vEnergy;",
+      "in float vAge;",
+      "in float vPeak;",
+      "in float vTop;",
+      "uniform vec2 uResolution;",
+      "uniform float uMainStart;",
+      "uniform vec4 uComposer;",
+      "uniform vec4 uContent;",
+      "uniform float uSafeMode;",
+      "uniform float uGlobal;",
+      "uniform float uGlow;",
+      "out vec4 outColor;",
+      "float softBox(vec2 p,vec4 r,float f){",
+      "  vec2 enter=smoothstep(r.xy-vec2(f),r.xy+vec2(f),p);",
+      "  vec2 leave=1.0-smoothstep(r.zw-vec2(f),r.zw+vec2(f),p);",
+      "  return enter.x*enter.y*leave.x*leave.y;",
+      "}",
+      "void main(){",
+      "  vec2 uv=gl_FragCoord.xy/max(uResolution,vec2(1.0));",
+      "  float sidebar=1.0-smoothstep(max(0.0,uMainStart-0.035),uMainStart+0.035,uv.x);",
+      "  float composer=softBox(uv,uComposer,0.035);",
+      "  float content=softBox(uv,uContent,0.055);",
+      "  float quiet=(1.0-sidebar*0.78)*(1.0-composer*0.82)*(1.0-content*0.38);",
+      "  if(uSafeMode< -0.5) quiet*=mix(0.42,1.0,smoothstep(0.12,0.58,uv.x));",
+      "  else if(uSafeMode>0.5&&uSafeMode<1.5) quiet*=mix(0.42,1.0,1.0-smoothstep(0.42,0.88,uv.x));",
+      "  else if(abs(uSafeMode)<0.5) quiet*=1.0-(1.0-smoothstep(0.0,0.28,abs(uv.x-0.5)))*0.32;",
+      "  vec3 normal=normalize(vNormal);",
+      "  float light=0.30+0.70*max(dot(normal,normalize(vec3(-0.35,0.86,0.38))),0.0);",
+      "  vec3 purple=vec3(0.427,0.212,0.910);",
+      "  vec3 gold=vec3(1.0,0.835,0.416);",
+      "  vec3 white=vec3(1.0,0.969,0.863);",
+      "  vec3 base=vec3(0.016,0.020,0.052);",
+      "  float tip=smoothstep(0.70,0.98,vTop);",
+      "  float goldMix=smoothstep(0.38,0.86,vEnergy+vPeak*0.28)*tip;",
+      "  float whiteMix=smoothstep(0.82,1.08,vPeak+vEnergy*0.30)*tip;",
+      "  vec3 color=mix(purple,gold,goldMix);",
+      "  color=mix(color,white,whiteMix*0.82);",
+      "  color*=mix(light,1.0,0.38+uGlobal*0.34);",
+      "  float fog=smoothstep(0.30,1.0,vAge);",
+      "  color=mix(color,base,fog*0.76);",
+      "  float alpha=(0.20+vEnergy*0.64+vPeak*0.12)*(1.0-fog*0.72)*quiet;",
+      "  if(uGlow>0.5){ color*=0.68+uGlobal*0.34; alpha*=0.20; }",
+      "  alpha=clamp(alpha,0.0,0.88);",
+      "  outColor=vec4(color*alpha,alpha);",
+      "}",
+    ].join("\n");
+
+    const createShader = (gl, type, source) => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("WebGL shader allocation failed");
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        gl.deleteShader(shader);
+        throw new Error("WebGL shader compile failed");
+      }
+      return shader;
+    };
+
+    const disposeWebGL = () => {
+      if (!webgl) return;
+      webgl.dispose();
+      webgl = null;
+      canvas?.remove();
+      canvas = null;
+    };
+
+    const initializeWebGL = () => {
+      const next = makeCanvas();
+      const gl = next.getContext?.("webgl2", {
+        alpha: true,
+        antialias: false,
+        depth: true,
+        stencil: false,
+        premultipliedAlpha: true,
+        preserveDrawingBuffer: false,
+        powerPreference: "low-power",
+      });
+      if (!gl) {
+        audioMetrics.webglFailures += 1;
+        next.remove();
+        return false;
+      }
+      let vertexShader = null;
+      let fragmentShader = null;
+      let program = null;
+      let vertexArray = null;
+      let cubeBuffer = null;
+      let instanceBuffer = null;
+      try {
+        vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexSource);
+        fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+        program = gl.createProgram();
+        if (!program) throw new Error("WebGL program allocation failed");
+        gl.attachShader(program, vertexShader);
+        gl.attachShader(program, fragmentShader);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw new Error("WebGL program link failed");
+        }
+        gl.deleteShader(vertexShader);
+        gl.deleteShader(fragmentShader);
+        vertexShader = null;
+        fragmentShader = null;
+        vertexArray = gl.createVertexArray();
+        cubeBuffer = gl.createBuffer();
+        instanceBuffer = gl.createBuffer();
+        if (!vertexArray || !cubeBuffer || !instanceBuffer) {
+          throw new Error("WebGL buffer allocation failed");
+        }
+        gl.bindVertexArray(vertexArray);
+        gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, cubeVertices(), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+        gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, instanceData.byteLength, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribDivisor(2, 1);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 24, 16);
+        gl.vertexAttribDivisor(3, 1);
+        gl.bindVertexArray(null);
+        const uniforms = {
+          viewProjection: gl.getUniformLocation(program, "uViewProjection"),
+          features: gl.getUniformLocation(program, "uFeatures"),
+          time: gl.getUniformLocation(program, "uTime"),
+          motion: gl.getUniformLocation(program, "uMotion"),
+          glow: gl.getUniformLocation(program, "uGlow"),
+          viewportOffset: gl.getUniformLocation(program, "uViewportOffset"),
+          resolution: gl.getUniformLocation(program, "uResolution"),
+          mainStart: gl.getUniformLocation(program, "uMainStart"),
+          composer: gl.getUniformLocation(program, "uComposer"),
+          content: gl.getUniformLocation(program, "uContent"),
+          safeMode: gl.getUniformLocation(program, "uSafeMode"),
+          global: gl.getUniformLocation(program, "uGlobal"),
+        };
+        const contextLost = (event) => {
+          event?.preventDefault?.();
+          audioMetrics.contextLosses += 1;
+          if (scheduledFrame !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(scheduledFrame);
+          }
+          if (scheduledTimer !== null) clearTimeout(scheduledTimer);
+          scheduledFrame = null;
+          scheduledTimer = null;
+          disposeWebGL();
+          if (!initializeCanvas2d()) transitionStatic();
+          else if (latest || hasResidualEnergy()) scheduleDraw();
+        };
+        next.addEventListener?.("webglcontextlost", contextLost);
+        const dispose = () => {
+          next.removeEventListener?.("webglcontextlost", contextLost);
+          gl.deleteBuffer(instanceBuffer);
+          gl.deleteBuffer(cubeBuffer);
+          gl.deleteVertexArray(vertexArray);
+          gl.deleteProgram(program);
+        };
+        const draw = (time) => {
+          gl.viewport(0, 0, next.width, next.height);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+          gl.enable(gl.BLEND);
+          gl.useProgram(program);
+          gl.bindVertexArray(vertexArray);
+          gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceData);
+          gl.uniformMatrix4fv(uniforms.viewProjection, false, viewProjection);
+          gl.uniform4f(
+            uniforms.features,
+            features.rms,
+            features.bass,
+            features.mid,
+            features.treble,
+          );
+          gl.uniform1f(uniforms.time, time);
+          gl.uniform1f(uniforms.motion, reducedMotion ? 0 : 1);
+          gl.uniform1f(uniforms.viewportOffset, mainStart);
+          gl.uniform2f(uniforms.resolution, next.width, next.height);
+          gl.uniform1f(uniforms.mainStart, mainStart);
+          gl.uniform4fv(uniforms.composer, composerRect);
+          gl.uniform4fv(uniforms.content, contentRect);
+          gl.uniform1f(uniforms.safeMode, safeMode);
+          gl.uniform1f(uniforms.global, features.rms + features.beatPulse);
+          gl.depthMask(true);
+          gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.uniform1f(uniforms.glow, 0);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, INSTANCE_COUNT);
+          gl.depthMask(false);
+          gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.uniform1f(uniforms.glow, 1);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, INSTANCE_COUNT);
+          gl.depthMask(true);
+          gl.bindVertexArray(null);
+        };
+        canvas = next;
+        webgl = { draw, dispose };
+        setBackend("webgl2");
+        resizeCanvas();
+        return true;
+      } catch {
+        audioMetrics.webglFailures += 1;
+        if (vertexShader) gl.deleteShader(vertexShader);
+        if (fragmentShader) gl.deleteShader(fragmentShader);
+        if (instanceBuffer) gl.deleteBuffer(instanceBuffer);
+        if (cubeBuffer) gl.deleteBuffer(cubeBuffer);
+        if (vertexArray) gl.deleteVertexArray(vertexArray);
+        if (program) gl.deleteProgram(program);
+        next.remove();
+        return false;
+      }
+    };
+
+    const disposeCanvas2d = () => {
+      canvas?.remove();
+      canvas = null;
+      context2d = null;
+    };
+
+    const initializeCanvas2d = () => {
+      const next = makeCanvas();
       const nextContext = next.getContext?.("2d", { alpha: true });
       if (!nextContext) {
         next.remove();
         return false;
       }
       canvas = next;
-      context = nextContext;
+      context2d = nextContext;
+      setBackend("canvas2d");
+      resizeCanvas();
       return true;
     };
 
-    const validUnit = (value) => Number.isFinite(value) && value >= 0 && value <= 1;
-    const isValidFrame = (frame) => frame && typeof frame === "object" && !Array.isArray(frame)
-      && Object.keys(frame).every((key) => allowedFrameKeys.has(key))
-      && frame.type === "features" && frame.protocolVersion === 1
-      && Number.isSafeInteger(frame.sequence) && frame.sequence > lastAcceptedSequence
-      && Number.isFinite(frame.monotonicMs) && frame.monotonicMs >= 0
-      && validUnit(frame.rms) && validUnit(frame.peak) && validUnit(frame.bass)
-      && validUnit(frame.mid) && validUnit(frame.treble) && typeof frame.beat === "boolean"
-      && Array.isArray(frame.bands) && frame.bands.length === 64
-      && frame.bands.every(validUnit);
-
-    const resizeCanvas = () => {
-      const width = typeof innerWidth === "number" && innerWidth > 0 ? innerWidth : 320;
-      const height = typeof innerHeight === "number" && innerHeight > 0 ? innerHeight : 180;
-      const scale = Math.min(
-        1.5,
-        typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1,
+    const maskCanvas2dRect = (left, bottom, right, top, strength) => {
+      context2d.globalAlpha = strength;
+      context2d.fillRect(
+        left * canvas.width,
+        (1 - top) * canvas.height,
+        (right - left) * canvas.width,
+        (top - bottom) * canvas.height,
       );
-      const nextWidth = Math.min(1600, Math.max(1, Math.round(width * scale)));
-      const nextHeight = Math.min(1000, Math.max(1, Math.round(height * scale)));
-      if (canvas.width !== nextWidth) canvas.width = nextWidth;
-      if (canvas.height !== nextHeight) canvas.height = nextHeight;
     };
 
-    const drawLatest = () => {
-      scheduledFrame = null;
-      scheduledTimer = null;
-      const record = latest;
-      latest = null;
-      if (!record || !canvas || !context) return;
-      resizeCanvas();
-      context.clearRect(0, 0, canvas.width, canvas.height);
-      const width = canvas.width / record.frame.bands.length;
-      const baseHeight = canvas.height * (0.08 + record.frame.rms * 0.18);
-      for (let index = 0; index < record.frame.bands.length; index += 1) {
-        const value = record.frame.bands[index];
-        const shaped = Math.min(1, value * 0.72 + record.frame.bass * 0.18 + record.frame.peak * 0.1);
-        const height = Math.max(1, baseHeight + shaped * canvas.height * 0.72);
-        context.fillStyle = index % 2 === 0 ? "#f5c84c" : "#7b5cff";
-        context.fillRect(
+    const drawCanvas2d = () => {
+      context2d.clearRect(0, 0, canvas.width, canvas.height);
+      context2d.globalCompositeOperation = "source-over";
+      context2d.globalAlpha = 0.44;
+      const width = canvas.width / BAND_COUNT;
+      const baseHeight = canvas.height * (0.04 + features.rms * 0.12);
+      for (let index = 0; index < BAND_COUNT; index += 1) {
+        const height = Math.max(
+          1,
+          baseHeight + smoothedBands[index] * canvas.height * 0.42,
+        );
+        context2d.fillStyle = index % 2 === 0 ? "#f5c84c" : "#7b5cff";
+        context2d.fillRect(
           index * width,
           canvas.height - height,
           Math.max(1, width - 1),
           height,
         );
       }
-      const queueLatencyMs = Math.max(0, now() - record.receivedAt);
+      context2d.globalCompositeOperation = "destination-out";
+      context2d.fillStyle = "#000";
+      maskCanvas2dRect(0, 0, mainStart, 1, 0.78);
+      maskCanvas2dRect(...composerRect, 0.82);
+      maskCanvas2dRect(...contentRect, 0.38);
+      if (safeMode === -1) maskCanvas2dRect(0, 0, 0.58, 1, 0.32);
+      else if (safeMode === 1) maskCanvas2dRect(0.42, 0, 1, 1, 0.32);
+      else if (safeMode === 0) maskCanvas2dRect(0.22, 0, 0.78, 1, 0.32);
+      context2d.globalCompositeOperation = "source-over";
+      context2d.globalAlpha = 1;
+    };
+
+    const hasResidualEnergy = () => {
+      if (
+        features.rms > 0.003 || features.peak > 0.003 || features.bass > 0.003
+        || features.mid > 0.003 || features.treble > 0.003 || features.beatPulse > 0.003
+      ) {
+        return true;
+      }
+      for (let index = 0; index < BAND_COUNT; index += 1) {
+        if (smoothedBands[index] > 0.003) return true;
+      }
+      for (let index = 0; index < INSTANCE_COUNT; index += 1) {
+        if (history[index] > 0.003) return true;
+      }
+      return false;
+    };
+
+    const transitionStatic = () => {
+      disposeWebGL();
+      disposeCanvas2d();
+      latest = null;
+      setBackend("static");
+      releaseLifecycle();
+    };
+
+    const ensureLifecycle = () => {
+      if (lifecycleActive) return;
+      lifecycleActive = true;
+      try {
+        motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+        reducedMotion = Boolean(motionQuery.matches);
+        motionHandler = (event) => {
+          reducedMotion = Boolean(event?.matches);
+          if (latest || hasResidualEnergy()) scheduleDraw();
+        };
+        motionQuery.addEventListener?.("change", motionHandler);
+      } catch {
+        motionQuery = null;
+        motionHandler = null;
+      }
+      visibilityHandler = () => {
+        if (document.hidden) {
+          if (scheduledFrame !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(scheduledFrame);
+          }
+          if (scheduledTimer !== null) clearTimeout(scheduledTimer);
+          scheduledFrame = null;
+          scheduledTimer = null;
+        } else if (latest || hasResidualEnergy()) {
+          scheduleDraw();
+        }
+      };
+      document.addEventListener?.("visibilitychange", visibilityHandler);
+    };
+
+    const releaseLifecycle = () => {
+      if (!lifecycleActive) return;
+      motionQuery?.removeEventListener?.("change", motionHandler);
+      document.removeEventListener?.("visibilitychange", visibilityHandler);
+      motionQuery = null;
+      motionHandler = null;
+      visibilityHandler = null;
+      lifecycleActive = false;
+      reducedMotion = false;
+    };
+
+    const smoothValue = (current, target, deltaMs, riseLimit) => {
+      const tau = target > current ? 75 : 280;
+      const alpha = 1 - Math.exp(-deltaMs / tau);
+      const next = current + (target - current) * alpha;
+      return clamp(next, current - 0.18, current + riseLimit);
+    };
+
+    const updateScene = (frame, deltaMs) => {
+      const bands = frame?.bands || silentBands;
+      features.rms = smoothValue(features.rms, frame?.rms || 0, deltaMs, 0.12);
+      features.peak = smoothValue(features.peak, frame?.peak || 0, deltaMs, 0.14);
+      features.bass = smoothValue(features.bass, frame?.bass || 0, deltaMs, 0.14);
+      features.mid = smoothValue(features.mid, frame?.mid || 0, deltaMs, 0.14);
+      features.treble = smoothValue(features.treble, frame?.treble || 0, deltaMs, 0.14);
+      for (let index = 0; index < BAND_COUNT; index += 1) {
+        smoothedBands[index] = smoothValue(
+          smoothedBands[index],
+          bands[index],
+          deltaMs,
+          0.20,
+        );
+      }
+      const pulseLimit = reducedMotion ? 0.02 : 0.10;
+      if (frame?.beat) features.beatPulse = Math.min(pulseLimit, features.beatPulse + pulseLimit * 0.8);
+      else features.beatPulse *= Math.exp(-deltaMs / 180);
+      historyHead = (historyHead + HISTORY_ROWS - 1) % HISTORY_ROWS;
+      const rowOffset = historyHead * GRID_COLUMNS;
+      for (let column = 0; column < GRID_COLUMNS; column += 1) {
+        const normalized = Math.abs((column / (GRID_COLUMNS - 1)) * 2 - 1);
+        const bandPosition = normalized * (BAND_COUNT - 1);
+        const low = Math.floor(bandPosition);
+        const high = Math.min(BAND_COUNT - 1, low + 1);
+        const mix = bandPosition - low;
+        history[rowOffset + column] = smoothedBands[low] * (1 - mix) + smoothedBands[high] * mix;
+      }
+      let offset = 0;
+      for (let row = 0; row < HISTORY_ROWS; row += 1) {
+        const physicalRow = (historyHead + row) % HISTORY_ROWS;
+        const age = row / (HISTORY_ROWS - 1);
+        const depthGain = 1 - age * 0.38;
+        const z = 4.2 - row * 0.72;
+        for (let column = 0; column < GRID_COLUMNS; column += 1) {
+          const center = 1 - Math.abs((column / (GRID_COLUMNS - 1)) * 2 - 1);
+          const energy = history[physicalRow * GRID_COLUMNS + column] * depthGain;
+          const bassRidge = features.bass * Math.pow(center, 3) * (0.44 - age * 0.12);
+          const shaped = clamp(energy * 0.88 + bassRidge, 0, 1);
+          const peak = clamp(
+            shaped * 0.78 + features.peak * 0.28
+              + features.treble * (1 - center) * 0.12
+              + features.beatPulse * (0.45 + center * 0.55),
+            0,
+            1,
+          );
+          instanceData[offset] = (column - (GRID_COLUMNS - 1) / 2) * 0.48;
+          instanceData[offset + 1] = z;
+          instanceData[offset + 2] = 0.16 + shaped * 5.5 + features.rms * 0.72;
+          instanceData[offset + 3] = shaped;
+          instanceData[offset + 4] = age;
+          instanceData[offset + 5] = peak;
+          offset += INSTANCE_STRIDE;
+        }
+      }
+    };
+
+    const canvasIsCurrent = () => {
+      const host = document.querySelector("main.main-surface") || document.body;
+      return canvas && canvas.isConnected !== false
+        && document.getElementById(AUDIO_CANVAS_ID) === canvas
+        && canvas.parentElement === host;
+    };
+
+    const ensureBackendCanvas = () => {
+      if (backend === "webgl2" && canvasIsCurrent()) return true;
+      if (backend === "canvas2d" && canvasIsCurrent()) return true;
+      if (backend === "static") return false;
+      if (backend === "webgl2") {
+        disposeWebGL();
+        if (initializeWebGL()) return true;
+      } else if (backend === "canvas2d") {
+        disposeCanvas2d();
+        if (initializeCanvas2d()) return true;
+        transitionStatic();
+        return false;
+      } else if (initializeWebGL()) {
+        return true;
+      }
+      if (initializeCanvas2d()) return true;
+      transitionStatic();
+      return false;
+    };
+
+    const drawLatest = (timestamp) => {
+      scheduledFrame = null;
+      scheduledTimer = null;
+      if (document.hidden || (backend !== "webgl2" && backend !== "canvas2d")) {
+        return;
+      }
+      if (!ensureBackendCanvas()) {
+        return;
+      }
+      const drawAt = Number.isFinite(timestamp) ? timestamp : now();
+      const cadence = 1000 / (reducedMotion ? Math.min(fps, 10) : fps);
+      if (lastRenderAt > 0 && drawAt - lastRenderAt < cadence - 1) {
+        scheduleDraw();
+        return;
+      }
+      let record = latest;
+      latest = null;
+      if (record && drawAt - record.receivedAt > STALE_FRAME_MS) {
+        audioMetrics.renderDropped += 1;
+        record = null;
+      }
+      if (!record && !hasResidualEnergy()) return;
+      resizeCanvas();
+      const deltaMs = lastRenderAt > 0
+        ? clamp(drawAt - lastRenderAt, 8, 100) : 1000 / fps;
+      const staleFor = hasInput ? Math.max(0, drawAt - lastInputAt) : Infinity;
+      if (!record && staleFor >= SILENCE_DECAY_MS) {
+        smoothedBands.fill(0);
+        history.fill(0);
+        features.rms = 0;
+        features.peak = 0;
+        features.bass = 0;
+        features.mid = 0;
+        features.treble = 0;
+        features.beatPulse = 0;
+      }
+      updateScene(record?.frame || null, deltaMs);
+      if (backend === "webgl2") webgl.draw(drawAt / 1000);
+      else drawCanvas2d();
+      lastRenderAt = drawAt;
       audioMetrics.drawn += 1;
-      audioMetrics.lastDrawnSequence = record.frame.sequence;
-      audioMetrics.queueLatencyTotalMs += queueLatencyMs;
-      audioMetrics.queueLatencyMaxMs = Math.max(audioMetrics.queueLatencyMaxMs, queueLatencyMs);
+      if (record) {
+        const queueLatencyMs = Math.max(0, now() - record.receivedAt);
+        audioMetrics.lastDrawnSequence = record.frame.sequence;
+        audioMetrics.queueLatencyTotalMs += queueLatencyMs;
+        audioMetrics.queueLatencyMaxMs = Math.max(audioMetrics.queueLatencyMaxMs, queueLatencyMs);
+        audioMetrics.queueLatencySamples += 1;
+      }
+      if (latest || (staleFor < SILENCE_DECAY_MS && hasResidualEnergy())) scheduleDraw();
     };
 
     const scheduleDraw = () => {
-      if (scheduledFrame !== null || scheduledTimer !== null) return;
+      if (document.hidden || scheduledFrame !== null || scheduledTimer !== null) return;
       if (typeof requestAnimationFrame === "function") {
         scheduledFrame = requestAnimationFrame(drawLatest);
       } else {
-        scheduledTimer = setTimeout(drawLatest, Math.round(1000 / fps));
+        const effectiveFps = reducedMotion ? Math.min(fps, 10) : fps;
+        scheduledTimer = setTimeout(() => drawLatest(now()), Math.round(1000 / effectiveFps));
       }
     };
 
     const push = (frame, config = {}) => {
+      if (retired) {
+        return { accepted: false, sequence: frame?.sequence ?? null, reason: "retired" };
+      }
       audioMetrics.received += 1;
       if (config?.fps !== undefined && ![10, 20, 30].includes(config.fps)) {
         audioMetrics.rejected += 1;
@@ -781,39 +1465,56 @@
         return { accepted: false, sequence: frame?.sequence ?? null, reason: "frame" };
       }
       fps = config?.fps ?? fps;
-      if (!ensureCanvas()) {
-        audioMetrics.rejected += 1;
-        return { accepted: false, sequence: frame.sequence, reason: "canvas" };
+      if (backend !== "static") {
+        ensureLifecycle();
+        ensureBackendCanvas();
       }
-      const replaced = Boolean(latest);
+      const replaced = backend !== "static" && Boolean(latest);
       if (replaced) audioMetrics.renderDropped += 1;
-      latest = { frame, receivedAt: now() };
       lastAcceptedSequence = frame.sequence;
+      lastAcceptedMonotonicMs = frame.monotonicMs;
       audioMetrics.accepted += 1;
       audioMetrics.lastAcceptedSequence = frame.sequence;
+      if (backend === "static") {
+        return { accepted: true, sequence: frame.sequence, replaced: false, backend };
+      }
+      const receivedAt = now();
+      latest = { frame, receivedAt };
+      lastInputAt = receivedAt;
+      hasInput = true;
       scheduleDraw();
-      return { accepted: true, sequence: frame.sequence, replaced };
+      return { accepted: true, sequence: frame.sequence, replaced, backend };
     };
 
     const snapshot = () => ({
-      active: Boolean(canvas),
-      fps,
-      metrics: {
-        ...audioMetrics,
-        queueLatencyMeanMs: audioMetrics.drawn
-          ? audioMetrics.queueLatencyTotalMs / audioMetrics.drawn : null,
-      },
-      canvas: canvas ? {
-        count: canvasCount(),
-        ariaHidden: canvas.getAttribute?.("aria-hidden") ?? null,
-        tabIndex: canvas.tabIndex,
-        pointerEvents: typeof getComputedStyle === "function"
-          ? getComputedStyle(canvas).pointerEvents : canvas.style.getPropertyValue("pointer-events"),
-        contain: canvas.style.getPropertyValue("contain"),
-      } : null,
-    });
+        active: Boolean(canvas),
+        fps,
+        metrics: {
+          ...audioMetrics,
+          queueLatencyMeanMs: audioMetrics.queueLatencySamples
+            ? audioMetrics.queueLatencyTotalMs / audioMetrics.queueLatencySamples : null,
+        },
+        canvas: canvas ? {
+          count: canvasCount(),
+          ariaHidden: canvas.getAttribute?.("aria-hidden") ?? null,
+          tabIndex: canvas.tabIndex,
+          pointerEvents: typeof getComputedStyle === "function"
+            ? getComputedStyle(canvas).pointerEvents : canvas.style.getPropertyValue("pointer-events"),
+          contain: canvas.style.getPropertyValue("contain"),
+        } : null,
+        renderer: {
+          backend,
+          reducedMotion,
+          columns: GRID_COLUMNS,
+          rows: HISTORY_ROWS,
+          instanceCapacity: INSTANCE_COUNT,
+          beatPulse: Number(features.beatPulse.toFixed(4)),
+          energy: Number(features.rms.toFixed(4)),
+        },
+      });
 
-    const stop = () => {
+    const stop = ({ retire = false } = {}) => {
+      if (retire) retired = true;
       if (scheduledFrame !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(scheduledFrame);
       }
@@ -821,15 +1522,36 @@
       scheduledFrame = null;
       scheduledTimer = null;
       latest = null;
-      lastAcceptedSequence = 0;
-      canvas?.remove();
+      disposeWebGL();
+      disposeCanvas2d();
       document.getElementById(AUDIO_CANVAS_ID)?.remove();
       canvas = null;
-      context = null;
+      releaseLifecycle();
+      smoothedBands.fill(0);
+      history.fill(0);
+      instanceData.fill(0);
+      features.rms = 0;
+      features.peak = 0;
+      features.bass = 0;
+      features.mid = 0;
+      features.treble = 0;
+      features.beatPulse = 0;
+      lastAcceptedSequence = 0;
+      lastAcceptedMonotonicMs = -1;
+      lastRenderAt = 0;
+      lastInputAt = 0;
+      hasInput = false;
+      historyHead = 0;
+      layoutDirty = true;
+      setBackend(retired ? "retired" : "idle");
       return true;
     };
 
-    return { push, snapshot, stop };
+    const markLayoutDirty = () => {
+      layoutDirty = true;
+    };
+
+    return { push, snapshot, stop, markLayoutDirty };
   };
 
   const audio = createAudioController();
@@ -838,7 +1560,7 @@
     const state = window[STATE_KEY];
     if (state?.installToken !== installToken) return false;
     window[DISABLED_KEY] = true;
-    state.audio?.stop?.();
+    state.audio?.stop?.({ retire: true });
     document.documentElement?.classList.remove("codex-dream-skin");
     document.documentElement?.removeAttribute(SHELL_ATTR);
     for (const name of ART_ATTRS) document.documentElement?.removeAttribute(name);
