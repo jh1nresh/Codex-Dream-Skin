@@ -33,17 +33,38 @@ PORT_EXPLICIT="false"
 RESTART_EXISTING="false"
 PROMPT_RESTART="false"
 FOREGROUND_INJECTOR="false"
+REQUIRE_READY_CDP="false"
+SYSTEM_AUDIO="false"
+AUDIO_HELPER=""
+AUDIO_HELPER_SHA256=""
+AUDIO_FPS="30"
+AUDIO_FPS_EXPLICIT="false"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --port) PORT="${2:-}"; PORT_EXPLICIT="true"; shift 2 ;;
     --restart-existing) RESTART_EXISTING="true"; shift ;;
     --prompt-restart) PROMPT_RESTART="true"; shift ;;
     --foreground-injector) FOREGROUND_INJECTOR="true"; shift ;;
+    --require-ready-cdp) REQUIRE_READY_CDP="true"; shift ;;
+    --system-audio) SYSTEM_AUDIO="true"; shift ;;
+    --audio-helper) AUDIO_HELPER="${2:-}"; shift 2 ;;
+    --audio-helper-sha256) AUDIO_HELPER_SHA256="${2:-}"; shift 2 ;;
+    --audio-fps) AUDIO_FPS="${2:-}"; AUDIO_FPS_EXPLICIT="true"; shift 2 ;;
     *) fail "Unknown start argument: $1" ;;
   esac
 done
 case "$PORT" in ''|*[!0-9]*) fail "Invalid port: $PORT" ;; esac
 [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || fail "Port must be between 1024 and 65535."
+case "$AUDIO_FPS" in 10|20|30) ;; *) fail "Audio FPS must be 10, 20, or 30." ;; esac
+if [ "$SYSTEM_AUDIO" = "true" ]; then
+  [ -n "$AUDIO_HELPER" ] || fail "System audio requires --audio-helper."
+  case "$AUDIO_HELPER" in /*) ;; *) fail "The audio helper path must be absolute." ;; esac
+  printf '%s' "$AUDIO_HELPER_SHA256" | /usr/bin/grep -Eq '^[a-f0-9]{64}$' \
+    || fail "System audio requires a lowercase SHA-256 helper hash."
+elif [ -n "$AUDIO_HELPER" ] || [ -n "$AUDIO_HELPER_SHA256" ] \
+  || [ "$AUDIO_FPS_EXPLICIT" = "true" ]; then
+  fail "Audio helper arguments require --system-audio."
+fi
 
 ensure_state_root
 if [ "$FOREGROUND_INJECTOR" != "true" ]; then
@@ -54,6 +75,36 @@ fi
 discover_codex_app
 require_signed_node_runtime
 
+if [ "$SYSTEM_AUDIO" = "true" ]; then
+  AUDIO_HELPER="$("$NODE" -e '
+    const crypto = require("node:crypto");
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const [helper, expected] = process.argv.slice(1);
+    const stat = fs.lstatSync(helper);
+    const canonical = fs.realpathSync(helper);
+    if (!path.isAbsolute(helper) || canonical !== helper || stat.isSymbolicLink()
+      || !stat.isFile() || stat.size < 1 || stat.size > 16 * 1024 * 1024
+      || (stat.mode & 0o022) !== 0 || stat.uid !== process.getuid()) process.exit(2);
+    fs.accessSync(helper, fs.constants.X_OK);
+    const digest = crypto.createHash("sha256").update(fs.readFileSync(helper)).digest("hex");
+    if (digest !== expected) process.exit(3);
+    process.stdout.write(canonical);
+  ' "$AUDIO_HELPER" "$AUDIO_HELPER_SHA256")" \
+    || fail "The local audio helper failed path, ownership, executable, or hash verification."
+fi
+
+launch_configured_injector_daemon() {
+  local selected_port="$1"
+  if [ "$SYSTEM_AUDIO" = "true" ]; then
+    launch_injector_daemon "$selected_port" \
+      --system-audio --audio-helper "$AUDIO_HELPER" \
+      --audio-helper-sha256 "$AUDIO_HELPER_SHA256" --audio-fps "$AUDIO_FPS"
+  else
+    launch_injector_daemon "$selected_port"
+  fi
+}
+
 if [ "$PORT_EXPLICIT" = "false" ] && [ -f "$STATE_PATH" ]; then
   saved_port="$(state_field port)" || fail "Could not read the existing state port."
   [ -n "$saved_port" ] && PORT="$saved_port"
@@ -61,6 +112,8 @@ fi
 
 DEBUG_READY="false"
 if verified_cdp_endpoint "$PORT"; then DEBUG_READY="true"; fi
+[ "$REQUIRE_READY_CDP" != "true" ] || [ "$DEBUG_READY" = "true" ] \
+  || fail "The local-audio launcher requires the existing verified ChatGPT CDP endpoint; it will not open or restart the app."
 
 if [ "$DEBUG_READY" = "true" ] && [ -n "$OPERATION_TOKEN" ]; then
   begin_client_operation "$PORT" apply 3000 "$OPERATION_TOKEN" >/dev/null 2>&1 || true
@@ -101,7 +154,7 @@ if [ "$DEBUG_READY" = "false" ]; then
   launch_codex_with_cdp "$PORT"
   # Start probing immediately instead of waiting for the native window to finish loading.
   if [ "$FOREGROUND_INJECTOR" != "true" ]; then
-    INJECTOR_PID="$(launch_injector_daemon "$PORT")"
+    INJECTOR_PID="$(launch_configured_injector_daemon "$PORT")"
   fi
   # Some builds open the window slowly; also try activating the app once.
   /usr/bin/open -na "$CODEX_BUNDLE" --args --remote-debugging-address=127.0.0.1 --remote-debugging-port="$PORT" >/dev/null 2>&1 || true
@@ -112,12 +165,18 @@ if [ "$DEBUG_READY" = "false" ]; then
 fi
 
 if [ "$FOREGROUND_INJECTOR" = "true" ]; then
+  if [ "$SYSTEM_AUDIO" = "true" ]; then
+    exec "$NODE" "$INJECTOR" --watch --port "$PORT" --theme-dir "$THEME_DIR" \
+      --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH" \
+      --system-audio --audio-helper "$AUDIO_HELPER" \
+      --audio-helper-sha256 "$AUDIO_HELPER_SHA256" --audio-fps "$AUDIO_FPS"
+  fi
   exec "$NODE" "$INJECTOR" --watch --port "$PORT" --theme-dir "$THEME_DIR" \
     --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH"
 fi
 
 if [ -z "$INJECTOR_PID" ]; then
-  INJECTOR_PID="$(launch_injector_daemon "$PORT")"
+  INJECTOR_PID="$(launch_configured_injector_daemon "$PORT")"
 fi
 /bin/sleep 0.15
 /bin/kill -0 "$INJECTOR_PID" 2>/dev/null || fail "The injector exited during startup. See $INJECTOR_ERROR_LOG"

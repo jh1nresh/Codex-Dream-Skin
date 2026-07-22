@@ -709,6 +709,7 @@ stop_recorded_injector() {
 
 launch_injector_daemon() {
   local port="$1"
+  shift
   local pid=""
   local deadline=$((SECONDS + 10))
   : > "$INJECTOR_LOG"
@@ -720,6 +721,7 @@ launch_injector_daemon() {
   if /bin/launchctl submit -l "$INJECTOR_JOB_LABEL" -o "$INJECTOR_LOG" -e "$INJECTOR_ERROR_LOG" -- \
     "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" \
     --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH" \
+    "$@" \
     >/dev/null 2>&1; then
     while [ "$SECONDS" -lt "$deadline" ]; do
       pid="$(/bin/launchctl print "gui/$(/usr/bin/id -u)/$INJECTOR_JOB_LABEL" 2>/dev/null \
@@ -736,6 +738,7 @@ launch_injector_daemon() {
   # Fallback for systems where launchctl submit is unavailable.
   /usr/bin/nohup "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" \
     --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH" \
+    "$@" \
     >>"$INJECTOR_LOG" 2>>"$INJECTOR_ERROR_LOG" &
   pid="$!"
   /bin/sleep 0.15
