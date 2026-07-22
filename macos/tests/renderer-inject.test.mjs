@@ -971,6 +971,21 @@ const assertArrayClose = (actual, expected, message, tolerance = 1e-5) => {
   }
 };
 
+const opaqueCssColors = (value) => [...value.matchAll(/#([0-9a-f]{6})\b|rgb\(([^)]+)\)/gi)]
+  .map((match) => {
+    if (match[1]) {
+      return [0, 2, 4].map((offset) => Number.parseInt(match[1].slice(offset, offset + 2), 16));
+    }
+    const components = match[2].trim().split(/[\s,]+/).filter(Boolean);
+    if (components.length !== 3) return null;
+    return components.map((component) => (
+      component.endsWith("%")
+        ? Number.parseFloat(component) * 2.55
+        : Number.parseFloat(component)
+    ));
+  })
+  .filter((color) => color?.every(Number.isFinite));
+
 const voxelGL = createFakeWebGL();
 const voxelFixture = createFixture({
   id: "audio-voxel-webgl2",
@@ -1004,6 +1019,20 @@ assert.equal(voxelCanvas.style.getPropertyValue("inset"), "0");
 assert.equal(voxelCanvas.style.getPropertyValue("pointer-events"), "none");
 assert.equal(voxelCanvas.style.getPropertyValue("user-select"), "none");
 assert.equal(voxelCanvas.style.getPropertyValue("contain"), "strict");
+const voxelBackground = voxelCanvas.style.getPropertyValue("background");
+assert.doesNotMatch(
+  voxelBackground,
+  /\brgba\(|\bhsla\(|\btransparent\b|#[0-9a-f]{4}\b|#[0-9a-f]{8}\b|\([^)]*\/\s*[\d.]+%?[^)]*\)/i,
+  "The voxel canvas background must use fully opaque color stops.",
+);
+const voxelBackgroundColors = opaqueCssColors(voxelBackground);
+assert.ok(voxelBackgroundColors.length >= 2,
+  "The voxel canvas background must expose opaque near-black color stops.");
+for (const [red, green, blue] of voxelBackgroundColors) {
+  const luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722;
+  assert.ok(blue >= red && blue >= green && Math.max(red, green, blue) <= 80 && luminance < 34,
+    `Voxel background stop rgb(${red}, ${green}, ${blue}) must stay near-black purple/navy.`);
+}
 assert.equal(voxelGL.calls.contextOptions.antialias, false);
 assert.equal(voxelGL.calls.contextOptions.stencil, false);
 assert.equal(voxelGL.calls.contextOptions.premultipliedAlpha, true);
@@ -1013,6 +1042,33 @@ for (const source of voxelGL.calls.shaderSources) {
   assert.ok(source.startsWith("#version 300 es"));
   assert.doesNotMatch(source, /SENTINEL_MUST_NOT_REACH_GLSL/);
 }
+const voxelFragmentShader = voxelGL.calls.shaderSources.find((source) => (
+  source.includes("out vec4 outColor")
+));
+assert.ok(voxelFragmentShader, "The voxel fragment shader must be captured by the GL harness.");
+const tipThreshold = voxelFragmentShader.match(
+  /float\s+tip\s*=\s*smoothstep\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([A-Za-z]\w*)\s*\)\s*;/,
+);
+assert.ok(tipThreshold, "The voxel shader must define a smooth top-cap threshold.");
+assert.equal(tipThreshold[3], "vTop", "The top cap must be driven only by voxel-local vTop.");
+assert.ok(Number(tipThreshold[1]) >= 0.85 && Number(tipThreshold[2]) >= 0.98
+  && Number(tipThreshold[2]) <= 1,
+"Gold and white highlights must stay concentrated on the voxel top cap.");
+const highlightThreshold = (name) => voxelFragmentShader.match(new RegExp(
+  `float\\s+${name}\\s*=\\s*smoothstep\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,[^;\\n]+\\)\\s*\\*\\s*tip\\s*;`,
+));
+const goldThreshold = highlightThreshold("goldMix");
+const whiteThreshold = highlightThreshold("whiteMix");
+assert.ok(goldThreshold && whiteThreshold,
+  "Gold and white highlight gates must both be multiplied by the top cap.");
+assert.ok(Number(goldThreshold[1]) >= 0.60 && Number(goldThreshold[2]) >= 0.95
+  && Number(goldThreshold[2]) <= 1,
+"Gold peaks must stay reserved for high-energy bins.");
+assert.ok(Number(whiteThreshold[1]) >= 0.85 && Number(whiteThreshold[2]) >= 1
+  && Number(whiteThreshold[2]) <= 1.12,
+"White peaks must stay reserved for the strongest transients.");
+assert.ok(Number(whiteThreshold[1]) > Number(goldThreshold[1])
+  && Number(whiteThreshold[2]) > Number(goldThreshold[2]));
 assert.equal(voxelGL.resources.live.shaders.size, 0,
   "Linked shaders must be released after setup.");
 assert.equal(voxelGL.resources.live.programs.size, 1);
@@ -1065,6 +1121,10 @@ assert.equal(voxelCanvas.width, 1600);
 assert.equal(voxelCanvas.height, 900);
 assert.deepEqual(voxelGL.calls.viewports.at(-1), [0, 0, 1600, 900]);
 assertArrayClose(voxelGL.calls.uniforms.get("uResolution"), [1600, 900], "Resolution uniform");
+const voxelViewProjection = voxelGL.calls.uniforms.get("uViewProjection");
+assert.equal(voxelViewProjection.length, 16);
+assert.ok(voxelViewProjection.every(Number.isFinite),
+  "The voxel camera must publish a finite view-projection matrix.");
 assert.equal(voxelGL.calls.uniforms.get("uMainStart"), 280 / 1920);
 assertArrayClose(
   voxelGL.calls.uniforms.get("uComposer"),
@@ -1170,6 +1230,76 @@ assert.equal(
   0,
 );
 assert.equal(voxelState.cleanup(), true);
+
+const geometryGL = createFakeWebGL();
+const geometryFixture = createFixture({
+  id: "audio-voxel-depth-geometry",
+  appearance: "dark",
+  art: { safeArea: "none", taskMode: "ambient" },
+}, { animationFrame: true, webgl2: geometryGL });
+vm.runInNewContext(geometryFixture.payload, geometryFixture.context);
+const geometryState = geometryFixture.window.__CODEX_DREAM_SKIN_STATE__;
+for (let sequence = 1; sequence <= 23; sequence += 1) {
+  geometryState.audio.push(audioFrame(sequence, {
+    rms: 1,
+    peak: 1,
+    bass: 0,
+    mid: 0,
+    treble: 0,
+    bands: Array(64).fill(1),
+  }), { fps: 10 });
+  geometryFixture.flushAnimationFrames(sequence * 100);
+}
+const geometryInstances = geometryGL.calls.bufferSubData.at(-1).values;
+const geometrySnapshot = geometryState.audio.snapshot().renderer;
+const geometryVertexArray = [...geometryGL.resources.live.vertexArrays][0];
+const instanceLayout = geometryVertexArray.attributes.get(2);
+const instanceStride = instanceLayout.stride / Float32Array.BYTES_PER_ELEMENT;
+const centerColumn = Math.floor(geometrySnapshot.columns / 2);
+const instanceAt = (row) => (row * geometrySnapshot.columns + centerColumn) * instanceStride;
+const geometryViewProjection = geometryGL.calls.uniforms.get("uViewProjection");
+const projectY = (worldX, worldY, worldZ) => {
+  const clipY = geometryViewProjection[1] * worldX
+    + geometryViewProjection[5] * worldY
+    + geometryViewProjection[9] * worldZ
+    + geometryViewProjection[13];
+  const clipW = geometryViewProjection[3] * worldX
+    + geometryViewProjection[7] * worldY
+    + geometryViewProjection[11] * worldZ
+    + geometryViewProjection[15];
+  return clipY / clipW;
+};
+const projectedRows = Array.from({ length: geometrySnapshot.rows }, (_, row) => {
+  const offset = instanceAt(row);
+  const worldX = geometryInstances[offset];
+  const worldZ = geometryInstances[offset + 1];
+  const height = geometryInstances[offset + 2];
+  return {
+    base: projectY(worldX, -1.72, worldZ),
+    top: projectY(worldX, -1.72 + height, worldZ),
+    energy: geometryInstances[offset + 3],
+  };
+});
+assert.equal(projectedRows.length, 18);
+assert.ok(projectedRows.every(({ base, top }) => base < 1 && top > -1 && top > base),
+  "Every terrain row must intersect the visible viewport with a positive column height.");
+const projectedBases = projectedRows.map(({ base }) => base);
+const projectedGaps = projectedBases.slice(1).map((base, index) => base - projectedBases[index]);
+assert.ok(projectedGaps.every((gap) => gap > 0.015),
+  "Terrain rows must remain ordered with a visible projected gap.");
+assert.ok(projectedBases.at(-1) - projectedBases[0] > 0.9,
+  "The projected terrain must span enough vertical depth to read as a field.");
+const projectedHeights = projectedRows.map(({ base, top }) => top - base);
+assert.ok(Math.min(...projectedHeights) > 0.25
+  && projectedHeights[0] / projectedHeights.at(-1) > 1.5,
+"Near columns must project taller than far columns while every row remains legible.");
+const frontInstance = instanceAt(0);
+const farInstance = instanceAt(geometrySnapshot.rows - 1);
+const frontEnergy = geometryInstances[frontInstance + 3];
+const farEnergy = geometryInstances[farInstance + 3];
+assert.ok(farEnergy / frontEnergy >= 0.5 && farEnergy / frontEnergy <= 0.85,
+  "Far rows must retain detail across the deeper terrain span.");
+geometryState.cleanup();
 
 const decayGL = createFakeWebGL();
 const decayFixture = createFixture({

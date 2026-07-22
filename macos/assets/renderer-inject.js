@@ -755,7 +755,7 @@
       next.style.setProperty("opacity", "1");
       next.style.setProperty(
         "background",
-        "radial-gradient(ellipse at 61% 68%, rgba(64, 30, 122, .34) 0%, rgba(9, 11, 28, .28) 48%, rgba(3, 5, 13, .46) 100%)",
+        "radial-gradient(ellipse at 61% 70%, #24124f 0%, #0b0d20 46%, #03050d 100%)",
       );
       const host = document.querySelector("main.main-surface") || document.body;
       if (typeof host?.prepend === "function") host.prepend(next);
@@ -841,8 +841,8 @@
 
     const updateProjection = () => {
       const aspect = Math.max(0.5, canvas.width / Math.max(1, canvas.height));
-      perspectiveMatrix(projection, Math.PI * 0.225, aspect, 0.1, 80);
-      lookAtMatrix(view, 0, 10.5, 15.5, 0, 1.3, -3.5);
+      perspectiveMatrix(projection, Math.PI * 0.25, aspect, 0.1, 80);
+      lookAtMatrix(view, 0, 8.8, 14.8, 0, 0.7, -4.8);
       multiplyMatrix(viewProjection, projection, view);
     };
 
@@ -981,20 +981,21 @@
       "  else if(abs(uSafeMode)<0.5) quiet*=1.0-(1.0-smoothstep(0.0,0.28,abs(uv.x-0.5)))*0.32;",
       "  vec3 normal=normalize(vNormal);",
       "  float light=0.30+0.70*max(dot(normal,normalize(vec3(-0.35,0.86,0.38))),0.0);",
-      "  vec3 purple=vec3(0.427,0.212,0.910);",
+      "  vec3 purple=vec3(0.380,0.160,0.960);",
       "  vec3 gold=vec3(1.0,0.835,0.416);",
       "  vec3 white=vec3(1.0,0.969,0.863);",
       "  vec3 base=vec3(0.016,0.020,0.052);",
-      "  float tip=smoothstep(0.70,0.98,vTop);",
-      "  float goldMix=smoothstep(0.38,0.86,vEnergy+vPeak*0.28)*tip;",
-      "  float whiteMix=smoothstep(0.82,1.08,vPeak+vEnergy*0.30)*tip;",
+      "  float tip=smoothstep(0.88,0.995,vTop);",
+      "  float goldMix=smoothstep(0.68,0.98,vEnergy+vPeak*0.22)*tip;",
+      "  float whiteMix=smoothstep(0.90,1.08,vPeak+vEnergy*0.20)*tip;",
       "  vec3 color=mix(purple,gold,goldMix);",
-      "  color=mix(color,white,whiteMix*0.82);",
-      "  color*=mix(light,1.0,0.38+uGlobal*0.34);",
-      "  float fog=smoothstep(0.30,1.0,vAge);",
-      "  color=mix(color,base,fog*0.76);",
-      "  float alpha=(0.20+vEnergy*0.64+vPeak*0.12)*(1.0-fog*0.72)*quiet;",
-      "  if(uGlow>0.5){ color*=0.68+uGlobal*0.34; alpha*=0.20; }",
+      "  color=mix(color,white,whiteMix*0.94);",
+      "  color*=mix(light,1.08,0.38+uGlobal*0.34);",
+      "  color*=1.0+goldMix*0.24+whiteMix*0.62;",
+      "  float fog=smoothstep(0.34,1.0,vAge);",
+      "  color=mix(color,base,fog*0.72);",
+      "  float alpha=(0.20+vEnergy*0.64+vPeak*0.12+tip*(goldMix*0.08+whiteMix*0.14))*(1.0-fog*0.62)*quiet;",
+      "  if(uGlow>0.5){ color*=0.72+uGlobal*0.38+whiteMix*0.28; alpha*=0.16+tip*(0.10+whiteMix*0.12); }",
       "  alpha=clamp(alpha,0.0,0.88);",
       "  outColor=vec4(color*alpha,alpha);",
       "}",
@@ -1338,12 +1339,12 @@
       for (let row = 0; row < HISTORY_ROWS; row += 1) {
         const physicalRow = (historyHead + row) % HISTORY_ROWS;
         const age = row / (HISTORY_ROWS - 1);
-        const depthGain = 1 - age * 0.38;
-        const z = 4.2 - row * 0.72;
+        const depthGain = 1 - age * 0.34;
+        const z = 5.4 - row * 0.86;
         for (let column = 0; column < GRID_COLUMNS; column += 1) {
           const center = 1 - Math.abs((column / (GRID_COLUMNS - 1)) * 2 - 1);
           const energy = history[physicalRow * GRID_COLUMNS + column] * depthGain;
-          const bassRidge = features.bass * Math.pow(center, 3) * (0.44 - age * 0.12);
+          const bassRidge = features.bass * Math.pow(center, 3) * (0.52 - age * 0.30);
           const shaped = clamp(energy * 0.88 + bassRidge, 0, 1);
           const peak = clamp(
             shaped * 0.78 + features.peak * 0.28
@@ -1354,7 +1355,7 @@
           );
           instanceData[offset] = (column - (GRID_COLUMNS - 1) / 2) * 0.48;
           instanceData[offset + 1] = z;
-          instanceData[offset + 2] = 0.16 + shaped * 5.5 + features.rms * 0.72;
+          instanceData[offset + 2] = 0.14 + shaped * 6.6 + features.rms * 0.86;
           instanceData[offset + 3] = shaped;
           instanceData[offset + 4] = age;
           instanceData[offset + 5] = peak;
