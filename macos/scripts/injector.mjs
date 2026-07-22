@@ -1,9 +1,9 @@
 import fs from "node:fs/promises";
 import { constants as fsConstants, watch as watchFs } from "node:fs";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { promisify } from "node:util";
+import { promisify, TextDecoder } from "node:util";
 import { fileURLToPath } from "node:url";
 import { readImageMetadata } from "./image-metadata.mjs";
 
@@ -21,6 +21,11 @@ const OPERATION_KINDS = new Set(["apply", "pause", "switch"]);
 const OPERATION_UI_STATES = new Set(["success", "error", "cancelled"]);
 const AUDIO_FPS_VALUES = new Set([10, 20, 30]);
 const MAX_AUDIO_PUSH_RECEIPTS = 32;
+const MAX_AUDIO_HELPER_LINE_BYTES = 8 * 1024;
+const MAX_AUDIO_HELPER_BYTES = 16 * 1024 * 1024;
+const AUDIO_HELPER_STATUS_STATES = new Set([
+  "permission_denied", "capture_failed", "capture_stopped",
+]);
 const AUDIO_FRAME_KEYS = new Set([
   "type", "protocolVersion", "sequence", "monotonicMs", "rms", "peak",
   "bass", "mid", "treble", "beat", "bands",
@@ -135,7 +140,7 @@ const OPERATION_UI_CSS = `
 let staticPayloadAssets = null;
 let operationSequence = 0;
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const options = {
     port: 9341,
     mode: "watch",
@@ -150,6 +155,9 @@ function parseArgs(argv) {
     operationMessage: null,
     operationToken: null,
     syntheticAudio: false,
+    systemAudio: false,
+    audioHelper: null,
+    audioHelperSha256: null,
     audioFps: 30,
     audioFpsExplicit: false,
   };
@@ -173,6 +181,15 @@ function parseArgs(argv) {
     else if (arg === "--operation-message") options.operationMessage = argv[++i];
     else if (arg === "--operation-token") options.operationToken = argv[++i];
     else if (arg === "--synthetic-audio") options.syntheticAudio = true;
+    else if (arg === "--system-audio") options.systemAudio = true;
+    else if (arg === "--audio-helper") {
+      const helper = argv[++i];
+      if (!helper || !path.isAbsolute(helper)) {
+        throw new Error("--audio-helper requires an absolute path");
+      }
+      options.audioHelper = helper;
+    }
+    else if (arg === "--audio-helper-sha256") options.audioHelperSha256 = argv[++i];
     else if (arg === "--audio-fps") {
       options.audioFps = Number(argv[++i]);
       options.audioFpsExplicit = true;
@@ -203,11 +220,23 @@ function parseArgs(argv) {
     }
   }
   options.audioFps = normalizeAudioFps(options.audioFps);
-  if (options.audioFpsExplicit && !options.syntheticAudio) {
-    throw new Error("--audio-fps requires --synthetic-audio");
+  if (options.syntheticAudio && options.systemAudio) {
+    throw new Error("--synthetic-audio and --system-audio are mutually exclusive");
   }
-  if (options.syntheticAudio && options.mode !== "watch") {
-    throw new Error("--synthetic-audio is available only in watch mode");
+  const audioEnabled = options.syntheticAudio || options.systemAudio;
+  if (options.audioFpsExplicit && !audioEnabled) {
+    throw new Error("--audio-fps requires an audio mode");
+  }
+  if (audioEnabled && options.mode !== "watch") {
+    throw new Error("Audio modes are available only in watch mode");
+  }
+  if (options.systemAudio) {
+    if (!options.audioHelper) throw new Error("--system-audio requires --audio-helper");
+    if (!/^[a-f0-9]{64}$/.test(options.audioHelperSha256 || "")) {
+      throw new Error("--system-audio requires a lowercase SHA-256 helper hash");
+    }
+  } else if (options.audioHelper || options.audioHelperSha256) {
+    throw new Error("Audio helper arguments require --system-audio");
   }
   return options;
 }
@@ -708,6 +737,314 @@ export function normalizeAudioFeatureFrame(input) {
     beat: input.beat,
     bands: input.bands.map((value, index) => unit(value, `bands[${index}]`)),
   };
+}
+
+function hasExactKeys(input, expected) {
+  const keys = Object.keys(input);
+  return keys.length === expected.size && keys.every((key) => expected.has(key));
+}
+
+export function normalizeAudioHelperFrame(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("Audio helper frame must be an object");
+  }
+  if (input.type === "features") return normalizeAudioFeatureFrame(input);
+  if (input.type === "ready") {
+    const keys = new Set([
+      "type", "protocolVersion", "mode", "sampleRate", "channels", "bandCount",
+    ]);
+    if (!hasExactKeys(input, keys) || input.protocolVersion !== 1 || input.mode !== "system"
+      || !Number.isInteger(input.sampleRate) || input.sampleRate < 8000 || input.sampleRate > 192000
+      || !Number.isInteger(input.channels) || input.channels < 1 || input.channels > 8
+      || input.bandCount !== 64) {
+      throw new Error("Invalid audio helper ready frame");
+    }
+    return { ...input };
+  }
+  if (input.type === "status") {
+    const keys = new Set([
+      "type", "protocolVersion", "state", "recoverable", "reason",
+    ]);
+    if (!hasExactKeys(input, keys) || input.protocolVersion !== 1
+      || !AUDIO_HELPER_STATUS_STATES.has(input.state)
+      || typeof input.recoverable !== "boolean"
+      || typeof input.reason !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(input.reason)) {
+      throw new Error("Invalid audio helper status frame");
+    }
+    return { ...input };
+  }
+  throw new Error("Unsupported audio helper frame type");
+}
+
+export function remapAudioTransportSequence(input, sequence) {
+  if (!Number.isSafeInteger(sequence) || sequence < 1) {
+    throw new Error("Audio transport sequence must be a positive safe integer");
+  }
+  return normalizeAudioFeatureFrame({ ...input, sequence });
+}
+
+export class BoundedNdjsonDecoder {
+  constructor(onLine, maximumLineBytes = MAX_AUDIO_HELPER_LINE_BYTES) {
+    if (typeof onLine !== "function" || !Number.isInteger(maximumLineBytes)
+      || maximumLineBytes < 1) {
+      throw new Error("Invalid NDJSON decoder configuration");
+    }
+    this.onLine = onLine;
+    this.maximumLineBytes = maximumLineBytes;
+    this.pending = Buffer.alloc(0);
+    this.textDecoder = new TextDecoder("utf-8", { fatal: true });
+  }
+
+  append(segment) {
+    if (this.pending.length + segment.length > this.maximumLineBytes) {
+      throw new Error("Audio helper line exceeds 8 KiB");
+    }
+    if (segment.length) this.pending = Buffer.concat([this.pending, segment]);
+  }
+
+  push(input) {
+    const chunk = Buffer.isBuffer(input) ? input : Buffer.from(input);
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(0x0a, offset);
+      if (newline === -1) {
+        this.append(chunk.subarray(offset));
+        return;
+      }
+      this.append(chunk.subarray(offset, newline));
+      let line = this.pending;
+      this.pending = Buffer.alloc(0);
+      if (line.at(-1) === 0x0d) line = line.subarray(0, -1);
+      if (!line.length) throw new Error("Audio helper emitted an empty line");
+      this.onLine(this.textDecoder.decode(line));
+      offset = newline + 1;
+    }
+  }
+
+  finish() {
+    if (this.pending.length) throw new Error("Audio helper ended with an unterminated line");
+  }
+}
+
+export class AudioRestartBudget {
+  constructor({ maximumRestarts = 3, windowMs = 300000, baseDelayMs = 250 } = {}) {
+    this.maximumRestarts = maximumRestarts;
+    this.windowMs = windowMs;
+    this.baseDelayMs = baseDelayMs;
+    this.restarts = [];
+  }
+
+  nextDelay(now = Date.now()) {
+    this.restarts = this.restarts.filter((timestamp) => now - timestamp < this.windowMs);
+    if (this.restarts.length >= this.maximumRestarts) return null;
+    this.restarts.push(now);
+    return this.baseDelayMs * (2 ** (this.restarts.length - 1));
+  }
+}
+
+export async function verifyAudioHelperExecutable(helperPath, expectedSha256) {
+  if (!path.isAbsolute(helperPath) || !/^[a-f0-9]{64}$/.test(expectedSha256 || "")) {
+    throw new Error("Invalid audio helper identity");
+  }
+  const [metadata, canonicalPath] = await Promise.all([
+    fs.lstat(helperPath),
+    fs.realpath(helperPath),
+  ]);
+  if (metadata.isSymbolicLink() || !metadata.isFile() || canonicalPath !== helperPath
+    || metadata.size < 1 || metadata.size > MAX_AUDIO_HELPER_BYTES
+    || (metadata.mode & 0o022) !== 0
+    || (typeof process.getuid === "function" && metadata.uid !== process.getuid())) {
+    throw new Error("Audio helper path or ownership is unsafe");
+  }
+  await fs.access(helperPath, fsConstants.X_OK);
+  const digest = createHash("sha256").update(await fs.readFile(helperPath)).digest("hex");
+  if (digest !== expectedSha256) throw new Error("Audio helper hash mismatch");
+  return { path: canonicalPath, sha256: digest, bytes: metadata.size };
+}
+
+export class ManagedAudioHelper {
+  constructor({
+    helperPath,
+    helperSha256,
+    fps,
+    onReady = () => {},
+    onFeature = () => {},
+    onStatus = () => {},
+    onUnavailable = () => {},
+    onDiagnostic = () => {},
+    onExhausted = () => {},
+    spawnProcess = spawn,
+    verifyExecutable = verifyAudioHelperExecutable,
+    restartBudget = new AudioRestartBudget(),
+    readyTimeoutMs = 8000,
+  }) {
+    this.helperPath = helperPath;
+    this.helperSha256 = helperSha256;
+    this.fps = normalizeAudioFps(fps);
+    this.onReady = onReady;
+    this.onFeature = onFeature;
+    this.onStatus = onStatus;
+    this.onUnavailable = onUnavailable;
+    this.onDiagnostic = onDiagnostic;
+    this.onExhausted = onExhausted;
+    this.spawnProcess = spawnProcess;
+    this.verifyExecutable = verifyExecutable;
+    this.restartBudget = restartBudget;
+    if (!Number.isFinite(readyTimeoutMs) || readyTimeoutMs <= 0 || readyTimeoutMs > 120000) {
+      throw new Error("Invalid audio helper ready timeout");
+    }
+    this.readyTimeoutMs = readyTimeoutMs;
+    this.child = null;
+    this.restartTimer = null;
+    this.readyTimer = null;
+    this.generation = 0;
+    this.stopping = false;
+    this.terminal = false;
+  }
+
+  async start() {
+    if (this.child || this.restartTimer) return;
+    this.stopping = false;
+    this.terminal = false;
+    await this.spawnGeneration();
+  }
+
+  async spawnGeneration() {
+    if (this.stopping || this.terminal) return;
+    await this.verifyExecutable(this.helperPath, this.helperSha256);
+    this.generation += 1;
+    const generation = this.generation;
+    let ready = false;
+    let lastLocalSequence = 0;
+    let protocolFailed = false;
+    let readyTimedOut = false;
+    let finalized = false;
+    const child = this.spawnProcess(
+      this.helperPath,
+      ["--fps", String(this.fps), "--parent-pid", String(process.pid)],
+      { shell: false, detached: false, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    this.child = child;
+    child.stdin?.on("error", () => {});
+
+    const failProtocol = () => {
+      if (protocolFailed) return;
+      protocolFailed = true;
+      this.onDiagnostic("protocol_error");
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (this.child === child && child.exitCode === null) child.kill("SIGKILL");
+      }, 1000).unref?.();
+    };
+    const clearReadyTimer = () => {
+      if (this.readyTimer === readyTimer) this.readyTimer = null;
+      clearTimeout(readyTimer);
+    };
+    const readyTimer = setTimeout(() => {
+      if (this.child !== child || generation !== this.generation || ready || finalized) return;
+      readyTimedOut = true;
+      this.onDiagnostic("ready_timeout", generation);
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (this.child === child && child.exitCode === null) child.kill("SIGKILL");
+      }, 1000).unref?.();
+    }, this.readyTimeoutMs);
+    readyTimer.unref?.();
+    this.readyTimer = readyTimer;
+    const stdoutDecoder = new BoundedNdjsonDecoder((line) => {
+      if (protocolFailed || readyTimedOut) return;
+      let parsed;
+      try {
+        parsed = normalizeAudioHelperFrame(JSON.parse(line));
+      } catch {
+        failProtocol();
+        return;
+      }
+      if (parsed.type === "ready") {
+        if (ready) return failProtocol();
+        ready = true;
+        clearReadyTimer();
+        this.onReady(parsed, generation);
+      } else if (parsed.type === "features") {
+        if (!ready || parsed.sequence <= lastLocalSequence) return failProtocol();
+        lastLocalSequence = parsed.sequence;
+        this.onFeature(parsed, generation);
+      } else {
+        this.onStatus(parsed, generation);
+        if (parsed.state === "permission_denied") this.terminal = true;
+      }
+    });
+    const stderrDecoder = new BoundedNdjsonDecoder((line) => {
+      const safe = /^[a-z_]+(?::-?[0-9]+)?$/.test(line) ? line : "redacted_diagnostic";
+      this.onDiagnostic(safe, generation);
+    }, 2048);
+    child.stdout?.on("data", (chunk) => {
+      try { stdoutDecoder.push(chunk); } catch { failProtocol(); }
+    });
+    child.stderr?.on("data", (chunk) => {
+      try { stderrDecoder.push(chunk); } catch { this.onDiagnostic("diagnostic_overflow", generation); }
+    });
+    const finalize = (code, signal) => {
+      if (finalized) return;
+      finalized = true;
+      clearReadyTimer();
+      if (this.child === child) this.child = null;
+      try { stdoutDecoder.finish(); } catch { protocolFailed = true; }
+      void this.handleExit({ code, signal, generation, protocolFailed, readyTimedOut });
+    };
+    child.once("error", () => {
+      this.onDiagnostic("spawn_error", generation);
+      finalize(null, null);
+    });
+    child.once("exit", finalize);
+  }
+
+  async handleExit({ code, signal, generation, protocolFailed, readyTimedOut }) {
+    if (this.stopping || generation !== this.generation) return;
+    const reason = readyTimedOut ? "ready_timeout"
+      : protocolFailed ? "protocol_error"
+      : this.terminal ? "permission_denied"
+        : code === 0 && signal === null ? "helper_stopped" : "helper_crashed";
+    await this.onUnavailable(reason, generation);
+    if (this.terminal || this.stopping) return;
+    const delay = this.restartBudget.nextDelay();
+    if (delay === null) {
+      this.terminal = true;
+      this.onExhausted(generation);
+      return;
+    }
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      this.spawnGeneration().catch(async () => {
+        await this.onUnavailable("helper_verification_failed", this.generation);
+        this.terminal = true;
+      });
+    }, delay);
+  }
+
+  async stop() {
+    this.stopping = true;
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+    if (this.readyTimer) clearTimeout(this.readyTimer);
+    this.readyTimer = null;
+    const child = this.child;
+    if (!child) return;
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.stdin?.end();
+    child.kill("SIGTERM");
+    let timer;
+    await Promise.race([
+      exited,
+      new Promise((resolve) => { timer = setTimeout(resolve, 2000); }),
+    ]);
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1000))]);
+    }
+    if (this.child === child) this.child = null;
+  }
 }
 
 export function createDeterministicAudioFrame(sequence, fps = 30) {
@@ -1502,6 +1839,7 @@ async function watchOperationState(statePath, onState) {
 
 async function runWatch(options) {
   let current = await loadPayload(options.themeDir);
+  const audioEnabled = options.syntheticAudio || options.systemAudio;
   const sessions = new Map();
   const rejected = new Set();
   let stopping = false;
@@ -1517,7 +1855,11 @@ async function runWatch(options) {
   let activeTargetSetups = 0;
   let syntheticAudioTimer = null;
   let syntheticAudioSequence = 0;
-  let latestSyntheticFrame = null;
+  let audioTransportSequence = 0;
+  let latestAudioFrame = null;
+  let audioSourceReady = options.syntheticAudio;
+  let systemAudioHelper = null;
+  let audioLifecycleChain = Promise.resolve();
   const audioPushReceipts = [];
   const targetSetupWaiters = new Set();
   let wakeControlWait = null;
@@ -1610,7 +1952,7 @@ async function runWatch(options) {
   };
 
   const stopAudioForRecord = async (record) => {
-    if (!options.syntheticAudio || record.audioStopped) return null;
+    if (!audioEnabled || record.audioStopped) return null;
     record.audioStopped = true;
     const dispatcher = record.audioDispatcher;
     record.audioDispatcher = null;
@@ -1632,30 +1974,97 @@ async function runWatch(options) {
   };
 
   const createAudioDispatcher = (record) => {
+    if (!audioEnabled || !audioSourceReady || !record.audioEligible || record.audioDispatcher) return;
     record.audioStopped = false;
     record.audioDispatcher = new LatestFrameDispatcher((frame) =>
       record.session.evaluate(
         audioPushExpression(frame, options.audioFps),
         Math.max(250, Math.min(2000, options.timeoutMs)),
       ));
-    if (latestSyntheticFrame) record.audioDispatcher.offer(latestSyntheticFrame);
+    if (latestAudioFrame) record.audioDispatcher.offer(latestAudioFrame);
+  };
+
+  const publishAudioFrame = (input) => {
+    if (!audioEnabled || !audioSourceReady || stopping || controlOnly) return;
+    audioTransportSequence += 1;
+    latestAudioFrame = remapAudioTransportSequence(input, audioTransportSequence);
+    for (const record of sessions.values()) {
+      if (!record.audioDispatcher || record.session.closed) continue;
+      try {
+        record.audioDispatcher.offer(latestAudioFrame);
+      } catch (error) {
+        console.error(`[dream-skin] audio frame offer failed: ${error.message}`);
+      }
+    }
   };
 
   const emitSyntheticAudioFrame = () => {
     if (!options.syntheticAudio || stopping || controlOnly) return;
     syntheticAudioSequence += 1;
-    latestSyntheticFrame = createDeterministicAudioFrame(
-      syntheticAudioSequence,
-      options.audioFps,
-    );
-    for (const record of sessions.values()) {
-      if (!record.audioDispatcher || record.session.closed) continue;
-      try {
-        record.audioDispatcher.offer(latestSyntheticFrame);
-      } catch (error) {
-        console.error(`[dream-skin] audio frame offer failed: ${error.message}`);
-      }
-    }
+    publishAudioFrame(createDeterministicAudioFrame(syntheticAudioSequence, options.audioFps));
+  };
+
+  const queueAudioLifecycle = (operation) => {
+    audioLifecycleChain = audioLifecycleChain.then(operation).catch((error) => {
+      console.error(`[dream-skin] audio lifecycle failed: ${error.message}`);
+    });
+    return audioLifecycleChain;
+  };
+
+  const stopSystemAudioSource = async () => {
+    audioSourceReady = false;
+    latestAudioFrame = null;
+    const helper = systemAudioHelper;
+    systemAudioHelper = null;
+    await helper?.stop();
+    await Promise.all([...sessions.values()].map((record) => stopAudioForRecord(record)));
+  };
+
+  const startSystemAudioSource = async () => {
+    if (!options.systemAudio || stopping || controlOnly || systemAudioHelper) return;
+    const helper = new ManagedAudioHelper({
+      helperPath: options.audioHelper,
+      helperSha256: options.audioHelperSha256,
+      fps: options.audioFps,
+      onReady: (frame, generation) => {
+        if (stopping || controlOnly || systemAudioHelper !== helper) return;
+        audioSourceReady = true;
+        latestAudioFrame = null;
+        queueAudioLifecycle(async () => {
+          for (const record of sessions.values()) createAudioDispatcher(record);
+        });
+        console.log(
+          `[dream-skin] system audio ready watcher=${process.pid} generation=${generation} `
+          + `(${frame.sampleRate} Hz, ${frame.channels} channels)`,
+        );
+      },
+      onFeature: (frame) => {
+        if (systemAudioHelper === helper) publishAudioFrame(frame);
+      },
+      onStatus: (frame) => {
+        console.error(`[dream-skin] audio helper status ${frame.state}:${frame.reason}`);
+      },
+      onUnavailable: (reason, generation) => {
+        if (systemAudioHelper !== helper) return Promise.resolve();
+        audioSourceReady = false;
+        latestAudioFrame = null;
+        return queueAudioLifecycle(async () => {
+          await Promise.all([...sessions.values()].map((record) => stopAudioForRecord(record)));
+          console.log(
+            `[dream-skin] system audio unavailable watcher=${process.pid} generation=${generation} `
+            + `(${reason})`,
+          );
+        });
+      },
+      onDiagnostic: (diagnostic) => {
+        console.error(`[dream-skin] audio helper diagnostic ${diagnostic}`);
+      },
+      onExhausted: () => {
+        console.error("[dream-skin] audio helper restart budget exhausted");
+      },
+    });
+    systemAudioHelper = helper;
+    await helper.start();
   };
 
   const registerEarlyForRecord = async (record, payload, revision) => {
@@ -1694,6 +2103,8 @@ async function runWatch(options) {
       message: operation.message || "暂停失败，原皮肤已恢复",
     };
     await releaseControlSessions();
+    if (options.syntheticAudio) audioSourceReady = true;
+    else await startSystemAudioSource();
     wakeControlLoop();
   };
 
@@ -1830,6 +2241,7 @@ async function runWatch(options) {
       if (busy && operation.status === "pausing") {
         await reloadChain.catch(() => {});
         await waitForTargetSetups();
+        await stopSystemAudioSource();
         await Promise.all([...sessions.values()].map(async (record) => {
           await invalidateEarly(record, { strict: true });
         }));
@@ -1857,9 +2269,12 @@ async function runWatch(options) {
       Math.round(1000 / options.audioFps),
     );
     console.log(`[dream-skin] synthetic audio enabled at ${options.audioFps} FPS`);
+  } else if (options.systemAudio) {
+    console.log(`[dream-skin] system audio enabled at ${options.audioFps} FPS`);
   }
 
   try {
+    if (options.systemAudio) await startSystemAudioSource();
     while (!stopping) {
       if (activeOperation && !isFreshBusyOperation(activeOperation)) {
         const expiredOperation = activeOperation;
@@ -1876,6 +2291,7 @@ async function runWatch(options) {
         }));
         if (expiredOperation.status === "pausing") {
           controlOnly = true;
+          await stopSystemAudioSource();
           await releaseControlSessions();
         }
       }
@@ -1939,6 +2355,7 @@ async function runWatch(options) {
             operationExternal: false,
             audioDispatcher: null,
             audioStopped: true,
+            audioEligible: false,
           };
           connectionEpoch = mutationEpoch;
           sessions.set(target.id, record);
@@ -2028,7 +2445,8 @@ async function runWatch(options) {
             current.revision,
           );
           if (!verification?.pass) throw new Error("Initial theme verification failed");
-          if (options.syntheticAudio) createAudioDispatcher(record);
+          record.audioEligible = true;
+          if (audioSourceReady) createAudioDispatcher(record);
           if (recoveryOperation && !activeOperation
             && pauseRecovery?.token === recoveryOperation.token) {
             await presentOperationUi(
@@ -2085,6 +2503,8 @@ async function runWatch(options) {
     }
   } finally {
     if (syntheticAudioTimer) clearInterval(syntheticAudioTimer);
+    await stopSystemAudioSource();
+    await audioLifecycleChain.catch(() => {});
     if (reloadTimer) clearTimeout(reloadTimer);
     closePayloadWatchers();
     closeOperationWatcher();
@@ -2097,10 +2517,12 @@ async function runWatch(options) {
     await Promise.all([...sessions.values()].map((record) => stopAudioForRecord(record)));
     await Promise.all([...sessions.values()].map((record) => removeEarly(record)));
     for (const record of sessions.values()) record.session.close();
-    if (options.syntheticAudio) {
+    if (audioEnabled) {
       console.log(`[dream-skin] audio-push-receipt ${JSON.stringify({
+        mode: options.systemAudio ? "system" : "synthetic",
         fps: options.audioFps,
         lastSyntheticSequence: syntheticAudioSequence,
+        lastTransportSequence: audioTransportSequence,
         targets: audioPushReceipts,
       })}`);
     }
